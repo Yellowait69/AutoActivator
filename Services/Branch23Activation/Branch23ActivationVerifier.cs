@@ -1,3 +1,5 @@
+using AutoActivator.Config;
+using AutoActivator.Models;
 using System;
 using System.Collections.Generic;
 using System.Data;
@@ -6,7 +8,6 @@ using System.Linq;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
-using AutoActivator.Config;
 
 namespace AutoActivator.Services.Branch23Activation
 {
@@ -71,28 +72,32 @@ namespace AutoActivator.Services.Branch23Activation
     }
 
     /// <summary>
-    /// Read-only SQL queries of the Branch 23 activation flow.
+    /// Read-only SQL queries of the Branch 23 & C05 activation flow.
     /// Tables are referenced through the explicit database connection.
     /// </summary>
     public static class Branch23ActivationQueries
     {
         public const string EliaContractByDemand = @"
 SELECT DISTINCT
-    CONVERT(varchar(30), h.IT5HDMDAIDN) AS DemandId,
+    CONVERT(varchar(30), @DemandId) AS DemandId,
     CONVERT(varchar(30), u.IT5UCONAIDN) AS EliaId,
     LTRIM(RTRIM(CONVERT(varchar(30), u.IT5UCONLREFEXN))) AS NumeroContrat,
-    NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), d.IT5HDMDCSTA))), '') AS DemandStatus,
-    d.IT5HDMDDCRE AS DemandCreationDate,
+    NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), dTarget.IT5HDMDCSTA))), '') AS DemandStatus,
+    dTarget.IT5HDMDDCRE AS DemandCreationDate,
     h.IT5HELTDTISMAJDB2 AS LinkUpdateDate,
     TRY_CONVERT(int, h.IT5HPRONSEQ) AS ProcessSequence,
     TRY_CONVERT(int, h.IT5HELTNSEQCON) AS ContractSequence,
     TRY_CONVERT(int, h.IT5HELTNSEQAVENOU) AS AmendmentSequence
-FROM [FJ1].[TB5HELT] AS h WITH (NOLOCK)
+FROM [FJ1].[TB5HDMD] AS dTarget WITH (NOLOCK)
+INNER JOIN [FJ1].[TB5HELT] AS h WITH (NOLOCK)
+    ON (
+           h.IT5HDMDAIDN = dTarget.IT5HDMDAIDN
+        OR (dTarget.IT5HDMDAIDNDMDREF IS NOT NULL AND dTarget.IT5HDMDAIDNDMDREF > 0 AND h.IT5HDMDAIDN = dTarget.IT5HDMDAIDNDMDREF)
+        OR (dTarget.IT5HDMDAIDNDMDLIE IS NOT NULL AND dTarget.IT5HDMDAIDNDMDLIE > 0 AND h.IT5HDMDAIDN = dTarget.IT5HDMDAIDNDMDLIE)
+       )
 INNER JOIN [FJ1].[TB5UCON] AS u WITH (NOLOCK)
     ON u.IT5UCONAIDN = h.IT5UCONAIDN
-LEFT JOIN [FJ1].[TB5HDMD] AS d WITH (NOLOCK)
-    ON d.IT5HDMDAIDN = h.IT5HDMDAIDN
-WHERE h.IT5HDMDAIDN = TRY_CONVERT(decimal(18, 0), @DemandId);";
+WHERE dTarget.IT5HDMDAIDN = TRY_CONVERT(decimal(18, 0), @DemandId);";
 
         public const string EliaContractByNumber = @"
 DECLARE @RawContract varchar(64) = LTRIM(RTRIM(@ContractNumber));
@@ -145,16 +150,47 @@ ELSE
         public const string EliaDemandDetails = @"
 SELECT TOP (1)
     d.IT5HDMDAIDN AS DemandId,
-    NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), d.IT5HDMDCPRD))), '') AS ProductCode,
-    NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), d.IT5HDMDCPCS))), '') AS ProcessCode,
-    NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), d.IT5HDMDCCDI))), '') AS ChannelCode,
-    NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), d.IT5HDMDCAPL))), '') AS ApplicationChannel,
+    COALESCE(
+        NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), d.IT5HDMDCPRD))), ''),
+        rel.ProductCode) AS ProductCode,
+    COALESCE(
+        NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), d.IT5HDMDCPCS))), ''),
+        rel.ProcessCode) AS ProcessCode,
+    COALESCE(
+        NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), d.IT5HDMDCCDI))), ''),
+        rel.ChannelCode) AS ChannelCode,
+    COALESCE(
+        NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), d.IT5HDMDCAPL))), ''),
+        rel.ApplicationChannel) AS ApplicationChannel,
     NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), d.IT5HDMDCSTA))), '') AS DemandStatus,
     d.IT5HDMDDCRE AS DemandCreationDate,
     NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), p.IT5UPMPCMDEPAI))), '') AS PaymentMethodCode
 FROM [FJ1].[TB5HDMD] AS d WITH (NOLOCK)
+OUTER APPLY
+(
+    SELECT TOP (1)
+        NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), d2.IT5HDMDCPRD))), '') AS ProductCode,
+        NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), d2.IT5HDMDCPCS))), '') AS ProcessCode,
+        NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), d2.IT5HDMDCCDI))), '') AS ChannelCode,
+        NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), d2.IT5HDMDCAPL))), '') AS ApplicationChannel
+    FROM [FJ1].[TB5HDMD] AS d2 WITH (NOLOCK)
+    WHERE d2.IT5HDMDAIDN <> d.IT5HDMDAIDN
+      AND (
+             (d.IT5HDMDAIDNDMDREF IS NOT NULL AND d.IT5HDMDAIDNDMDREF > 0 AND d2.IT5HDMDAIDN = d.IT5HDMDAIDNDMDREF)
+          OR (d.IT5HDMDAIDNDMDLIE IS NOT NULL AND d.IT5HDMDAIDNDMDLIE > 0 AND d2.IT5HDMDAIDN = d.IT5HDMDAIDNDMDLIE)
+          OR d2.IT5HDMDAIDNDMDREF = d.IT5HDMDAIDN
+          OR d2.IT5HDMDAIDNDMDLIE = d.IT5HDMDAIDN
+          )
+    ORDER BY
+        CASE WHEN NULLIF(LTRIM(RTRIM(d2.IT5HDMDCCDI)), '') IS NULL THEN 1 ELSE 0 END,
+        d2.IT5HDMDDTISMAJDB2 DESC
+) AS rel
 LEFT JOIN [FJ1].[TB5HELT] AS h WITH (NOLOCK)
-    ON h.IT5HDMDAIDN = d.IT5HDMDAIDN
+    ON (
+           h.IT5HDMDAIDN = d.IT5HDMDAIDN
+        OR (d.IT5HDMDAIDNDMDREF IS NOT NULL AND d.IT5HDMDAIDNDMDREF > 0 AND h.IT5HDMDAIDN = d.IT5HDMDAIDNDMDREF)
+        OR (d.IT5HDMDAIDNDMDLIE IS NOT NULL AND d.IT5HDMDAIDNDMDLIE > 0 AND h.IT5HDMDAIDN = d.IT5HDMDAIDNDMDLIE)
+       )
 LEFT JOIN [FJ1].[TB5UPMP] AS p WITH (NOLOCK)
     ON p.IT5UCONAIDN = h.IT5UCONAIDN
 WHERE d.IT5HDMDAIDN = @DemandId
@@ -179,6 +215,13 @@ INNER JOIN [FJ1].[TB5UCON] AS u WITH (NOLOCK)
     ON u.IT5UCONAIDN = p.IT5UCONAIDN
 WHERE p.IT5UCONAIDN = @EliaId
 ORDER BY p.IT5UAVENSEQ, p.IT5UPRPCTYPPRI, p.IT5UGARCGAR;";
+
+        public const string EliaContractStartDate = @"
+SELECT TOP (1)
+    u.IT5UCONDDEB AS DateDebutContrat,
+    LTRIM(RTRIM(u.IT5UCONLREFEXN)) AS NumeroContrat
+FROM [FJ1].[TB5UCON] AS u WITH (NOLOCK)
+WHERE u.IT5UCONAIDN = @EliaId;";
 
         public const string PrctRows = @"
 SELECT
@@ -225,6 +268,35 @@ WHERE NO_CNT = @CoInterneLisa;";
                 Status = Pe01CheckStatus.NOT_AVAILABLE,
                 Detail = "LV.ELIAT0 is not accessible from SQL Server (location NOT CONFIRMED). PE01 not checked directly."
             });
+    }
+
+    /// <summary>
+    /// Pré-contrôle SQL optionnel avant la relance d'un contrat Broker (Passe 2).
+    /// Règle de sécurité 3 : aucune colonne ELIA connue (TB5HDMD / TB5UCON) ne certifiant
+    /// à 100 % le passage manuel en « Actif » sur l'outil Web externe, l'implémentation par défaut
+    /// retourne NotAvailable sans rien deviner d'incertain, et délègue la preuve métier stricte
+    /// au garde-fou LV.SCNTT0 immédiat après LI1J04D2 (Règle 1).
+    /// </summary>
+    public interface IBrokerWebActivationPreChecker
+    {
+        Task<BrokerWebPreCheckResult> CheckBeforeResumeAsync(
+            string? demandId,
+            string? eliaId,
+            string? contractNumber,
+            CancellationToken token);
+    }
+
+    public sealed class UnavailableBrokerWebActivationPreChecker : IBrokerWebActivationPreChecker
+    {
+        public Task<BrokerWebPreCheckResult> CheckBeforeResumeAsync(
+            string? demandId,
+            string? eliaId,
+            string? contractNumber,
+            CancellationToken token) =>
+            Task.FromResult(new BrokerWebPreCheckResult(
+                BrokerWebPreCheckStatus.NotAvailable,
+                "Aucun indicateur SQL ELIA (TB5HDMD/TB5UCON) confirmé à 100 % pour l'activation Web Broker ; " +
+                "le garde-fou LV.SCNTT0 immédiat après LI1J04D2 (avant VNI / LVDQ) assure la preuve stricte."));
     }
 
     /// <summary>
@@ -302,7 +374,7 @@ WHERE NO_CNT = @CoInterneLisa;";
     }
 
     /// <summary>
-    /// SQL read/verification of the Branch 23 activation flow.
+    /// SQL read/verification of the Branch 23 & C05 activation flow.
     /// Automatically resolves Bank or Broker New Generation from ELIA ChannelCode.
     /// </summary>
     public sealed class Branch23ActivationVerifier
@@ -490,9 +562,9 @@ WHERE NO_CNT = @CoInterneLisa;";
                 })
                 .Select(group => group
                     .OrderByDescending(candidate => candidate.IsActiveDemand)
+                    .ThenByDescending(candidate => candidate.AmendmentSequence)
                     .ThenByDescending(candidate => candidate.ProcessSequence)
                     .ThenByDescending(candidate => candidate.ContractSequence)
-                    .ThenByDescending(candidate => candidate.AmendmentSequence)
                     .ThenByDescending(candidate => candidate.LinkUpdateDate)
                     .ThenByDescending(candidate => candidate.DemandCreationDate)
                     .First())
@@ -519,6 +591,36 @@ WHERE NO_CNT = @CoInterneLisa;";
                 ContractStartDate = Date(r, "DateDebutContrat"),
                 ContractNumber = Str(r, "NumeroContrat")
             }).ToList();
+        }
+
+        private async Task<DateTime?> TryGetContractStartDateAsync(string eliaId, CancellationToken token)
+        {
+            if (string.IsNullOrWhiteSpace(eliaId))
+            {
+                return null;
+            }
+
+            try
+            {
+                DataTable table = await _sql.QueryAsync(
+                        Branch23Database.Elia,
+                        Branch23ActivationQueries.EliaContractStartDate,
+                        new Dictionary<string, object> { ["@EliaId"] = eliaId },
+                        token)
+                    .ConfigureAwait(false);
+
+                return table.Rows.Count > 0
+                    ? Date(table.Rows[0], "DateDebutContrat")
+                    : null;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         public async Task<Branch23EliaDemandDetails> GetDemandDetailsAsync(
@@ -614,7 +716,8 @@ WHERE NO_CNT = @CoInterneLisa;";
             bool overrideApplied,
             DateTime? runDateOverride,
             decimal? amountOverride,
-            CancellationToken token)
+            CancellationToken token,
+            bool allowZeroPremium = false)
         {
             var elia = await ResolveEliaContractAsync(
                     demandId,
@@ -625,6 +728,10 @@ WHERE NO_CNT = @CoInterneLisa;";
             Branch23EliaDemandDetails details =
                 await GetDemandDetailsAsync(elia.DemandId, token)
                     .ConfigureAwait(false);
+
+            bool effectiveAllowZeroPremium =
+                allowZeroPremium ||
+                ContractProfileClassifier.IsC05Process(details.ProcessCode);
 
             Branch23PaymentParameters payment =
                 Branch23PaymentParameters.ResolveFromChannelCode(details.ChannelCode);
@@ -680,7 +787,8 @@ WHERE NO_CNT = @CoInterneLisa;";
                     },
                     TotalRows = rows.Count,
                     Amount = Branch23ActivationResolver.FormatAmount(amountOverride.Value),
-                    Reason = "Manual override"
+                    Reason = "Manual override",
+                    AllowZeroPremium = effectiveAllowZeroPremium
                 };
             }
             else if (rows.Count == 0 && amountOverride.HasValue && amountOverride.Value > 0m)
@@ -699,7 +807,38 @@ WHERE NO_CNT = @CoInterneLisa;";
                     },
                     TotalRows = 0,
                     Amount = Branch23ActivationResolver.FormatAmount(amountOverride.Value),
-                    Reason = "Fallback amount (TB5UPRP empty)"
+                    Reason = "Fallback amount (TB5UPRP empty)",
+                    AllowZeroPremium = effectiveAllowZeroPremium
+                };
+            }
+            else if (effectiveAllowZeroPremium && !rows.Any(r => r.GrossPremium is > 0m))
+            {
+                Branch23PremiumRow? anyRow = rows.FirstOrDefault();
+                DateTime? uconStartDate = anyRow?.ContractStartDate ??
+                    await TryGetContractStartDateAsync(elia.EliaId, token).ConfigureAwait(false);
+
+                premium = new Branch23PremiumSelection
+                {
+                    Selected = new Branch23PremiumRow
+                    {
+                        EliaId = elia.EliaId,
+                        ContractNumber = startEnd.FullContractNumber,
+                        AmendmentSequence = anyRow?.AmendmentSequence ?? "0",
+                        Guarantee = anyRow?.Guarantee ?? string.Empty,
+                        PremiumGroup = anyRow?.PremiumGroup ?? string.Empty,
+                        PremiumType = anyRow?.PremiumType ?? string.Empty,
+                        GrossPremium = 0m,
+                        NetPremium = anyRow?.NetPremium ?? 0m,
+                        FirstPremiumDate = anyRow?.FirstPremiumDate,
+                        PaymentDate = anyRow?.PaymentDate,
+                        ContractStartDate = uconStartDate
+                    },
+                    TotalRows = rows.Count,
+                    Amount = Branch23ActivationResolver.FormatAmount(0m),
+                    Reason = ContractProfileClassifier.IsC05Process(details.ProcessCode)
+                        ? "Process C05 without positive premium (D0/D2 direct)"
+                        : "Billing bypassed (SkipPrime / Broker resume from D0)",
+                    AllowZeroPremium = true
                 };
             }
             else
@@ -723,10 +862,13 @@ WHERE NO_CNT = @CoInterneLisa;";
             }
             else
             {
+                DateTime? fallbackContractStartDate = selected.ContractStartDate ??
+                    await TryGetContractStartDateAsync(elia.EliaId, token).ConfigureAwait(false);
+
                 runDate = Branch23ActivationResolver.ResolveRunDate(
                     selected.PaymentDate,
                     selected.FirstPremiumDate,
-                    selected.ContractStartDate,
+                    fallbackContractStartDate,
                     details.DemandCreationDate);
             }
 
@@ -892,10 +1034,6 @@ WHERE NO_CNT = @CoInterneLisa;";
 
         // ------------------------------------------------------- SQL PRCTT0 INSERT & LISA FMVDT0 MOVEMENTS
 
-        /// <summary>
-        /// Insertion directe via SQL dans [LV000PD0_x].[LV].[PRCTT0] en copiant une ligne modèle
-        /// (identique à la procédure manuelle SSMS pour Broker / PremElia Ligne 1).
-        /// </summary>
         public async Task<(bool Inserted, string Detail)> InsertPrctRowViaSqlAsync(
             Branch23ActivationPlan plan,
             CancellationToken token)
@@ -1056,10 +1194,6 @@ EXEC sp_executesql
                     : "SQL LV.PRCTT0 : aucune ligne insérée (déjà présente ou aucune ligne modèle trouvée).");
         }
 
-        /// <summary>
-        /// Lit l'état des mouvements de fonds dans [LV000FD0_x].[LV].[FMVDT0]
-        /// (État 2 après LVDQFG03, État 4 après LVDQFG01).
-        /// </summary>
         public async Task<(IReadOnlyList<string> Funds, string Summary, bool HasState4, bool HasState2)>
             GetFundMovementsSummaryAsync(string start, CancellationToken token)
         {

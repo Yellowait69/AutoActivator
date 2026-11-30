@@ -45,6 +45,9 @@ namespace AutoActivator.Models
 
     public sealed class EliaFundFeature
     {
+        private static readonly DateTime TechnicalMinDate = new(1900, 1, 1);
+        private static readonly DateTime OpenEndedSentinelDate = new(2999, 12, 31);
+
         public int? AddendumSequence { get; init; }
         public string GuaranteeCode { get; init; } = string.Empty;
         public int? FundSequence { get; init; }
@@ -59,6 +62,15 @@ namespace AutoActivator.Models
             !string.IsNullOrWhiteSpace(FundCode) ||
             !string.IsNullOrWhiteSpace(SecondaryFundCode);
 
+        /// <summary>
+        /// Indique si le support fonds est ouvert/actif (pas de date de clôture IT5UGFFDIAC effective).
+        /// </summary>
+        public bool IsActiveFeature =>
+            HasFundCode &&
+            (!FundEndDate.HasValue ||
+             FundEndDate.Value.Date <= TechnicalMinDate ||
+             FundEndDate.Value.Date >= OpenEndedSentinelDate);
+
         public string NormalizedFundCode => NormalizeCode(FundCode);
         public string NormalizedSecondaryFundCode => NormalizeCode(SecondaryFundCode);
 
@@ -71,7 +83,8 @@ namespace AutoActivator.Models
             $"Percentage={FormatNullableDecimal(FundPercentage)}, " +
             $"Indicator={Display(FundIndicator)}, " +
             $"ActivationDate={FormatNullableDate(FundActivationDate)}, " +
-            $"EndDate={FormatNullableDate(FundEndDate)}";
+            $"EndDate={FormatNullableDate(FundEndDate)}, " +
+            $"Active={(IsActiveFeature ? "YES" : "NO")}";
 
         private static string NormalizeCode(string? value) =>
             string.IsNullOrWhiteSpace(value)
@@ -122,6 +135,9 @@ namespace AutoActivator.Models
                 StringComparer.OrdinalIgnoreCase);
 
         private IReadOnlyList<EliaFundFeature> _fundFeatures = EmptyFundFeatures;
+        private int? _activeFundFeatureCount;
+        private int? _historicalFundFeatureCount;
+        private ContractProductCategory? _productCategory;
 
         public string Environment { get; init; } = string.Empty;
         public bool HasResolvedEnvironment => !string.IsNullOrWhiteSpace(Environment);
@@ -182,11 +198,26 @@ namespace AutoActivator.Models
             init => _fundFeatures = value ?? EmptyFundFeatures;
         }
 
-        public int FundFeatureCount => _fundFeatures.Count;
-        public bool HasFundFeatures => FundFeatureCount > 0;
+        public int ActiveFundFeatureCount
+        {
+            get => _activeFundFeatureCount ?? _fundFeatures.Count(feature => feature.IsActiveFeature);
+            init => _activeFundFeatureCount = Math.Max(0, value);
+        }
+
+        public int HistoricalFundFeatureCount
+        {
+            get => _historicalFundFeatureCount ?? Math.Max(_fundFeatures.Count, ActiveFundFeatureCount);
+            init => _historicalFundFeatureCount = Math.Max(0, value);
+        }
+
+        public int FormulaFeatureCount { get; init; }
+
+        public int FundFeatureCount => ActiveFundFeatureCount;
+        public bool HasFundFeatures => ActiveFundFeatureCount > 0;
 
         public IReadOnlyList<string> DistinctFundCodes =>
             _fundFeatures
+                .Where(feature => feature.IsActiveFeature)
                 .SelectMany(feature => new[]
                 {
                     feature.NormalizedFundCode,
@@ -201,24 +232,49 @@ namespace AutoActivator.Models
         public BranchDetectionSource BranchDetectionSource { get; init; } =
             BranchDetectionSource.Unknown;
         public string BranchDetectionReason { get; init; } = string.Empty;
+
+        public ContractProductCategory ProductCategory
+        {
+            get => _productCategory ?? ContractProfileClassifier.ResolveCategory(
+                NormalizedProcessCode,
+                NormalizedProductCode,
+                ActiveFundFeatureCount,
+                DistinctFundCodes,
+                forceWithFunds: !ContractProfileClassifier.IsC05Process(NormalizedProcessCode) &&
+                                (BranchClassification == ContractBranchClassification.Branch23 ||
+                                 BranchClassification == ContractBranchClassification.CompositeWithFunds));
+            init => _productCategory = value;
+        }
+
+        public string CategoryDisplay => ProductCategory.ToDisplayBadge(NormalizedProcessCode);
+
         public bool IsBranch23 =>
-            BranchClassification == ContractBranchClassification.Branch23 ||
-            BranchClassification == ContractBranchClassification.CompositeWithFunds ||
-            HasFundFeatures;
+            ProductCategory.RequiresFundsAndVniJobs() ||
+            (!ContractProfileClassifier.IsC05Process(NormalizedProcessCode) &&
+             (BranchClassification == ContractBranchClassification.Branch23 ||
+              BranchClassification == ContractBranchClassification.CompositeWithFunds ||
+              HasFundFeatures));
+
         public bool IsStandard =>
-            BranchClassification == ContractBranchClassification.Standard;
+            BranchClassification == ContractBranchClassification.Standard &&
+            !ProductCategory.RequiresFundsAndVniJobs();
+
         public string BranchDisplay =>
-            IsBranch23
-                ? "Branche 23"
-                : IsStandard || HasProductCode
-                    ? "Branche 21"
-                    : "N/A";
+            ProductCategory.IsC05()
+                ? CategoryDisplay
+                : IsBranch23
+                    ? "Branche 23"
+                    : IsStandard || HasProductCode
+                        ? "Branche 21"
+                        : "N/A";
+
         public bool HasFundComponent =>
-            IsBranch23 ||
-            BranchClassification == ContractBranchClassification.CompositeWithFunds ||
+            ProductCategory.RequiresFundsAndVniJobs() ||
             HasFundFeatures;
+
         public bool HasResolvedBranchClassification =>
-            BranchClassification != ContractBranchClassification.Unknown;
+            BranchClassification != ContractBranchClassification.Unknown ||
+            ProductCategory != ContractProductCategory.Unknown;
 
         /// <summary>
         /// Nullable for compatibility with resolvers that explicitly assign null.
@@ -228,6 +284,16 @@ namespace AutoActivator.Models
 
         public PreActivationBusinessChannel EffectiveBusinessChannel =>
             BusinessChannel ?? ResolveBusinessChannel(NormalizedChannelCode);
+
+        public DistributionChannel DistributionChannel => EffectiveBusinessChannel switch
+        {
+            PreActivationBusinessChannel.Bank => DistributionChannel.Bank,
+            PreActivationBusinessChannel.BrokerNewGeneration => DistributionChannel.Broker,
+            _ => DistributionChannel.Unknown
+        };
+
+        public bool IsBrokerChannel => DistributionChannel == DistributionChannel.Broker;
+        public bool RequiresBrokerPauseBeforeD0 => IsBrokerChannel;
 
         public string BusinessChannelName => EffectiveBusinessChannel switch
         {
@@ -261,6 +327,8 @@ namespace AutoActivator.Models
                 $"CHANNEL_{NormalizedChannelCode}_BROKER_NEW_GEN_80819_H",
             _ => "NO_CHANNEL_RULE"
         };
+
+        public string PlannedJclSummary { get; init; } = string.Empty;
 
         public bool IsPaymentRoutingResolved =>
             HasResolvedBusinessChannel &&
@@ -339,9 +407,11 @@ namespace AutoActivator.Models
             $"DemandId={DemandId.ToString(CultureInfo.InvariantCulture)}, " +
             $"Product={Display(ProductCode)}, " +
             $"Process={Display(ProcessCode)}, " +
+            $"Category={CategoryDisplay} ({ProductCategory}), " +
             $"Channel={Display(NormalizedChannelCode)}, " +
             $"AppChannel={Display(ApplicationChannelCode)}, " +
             $"BusinessChannel={BusinessChannelName}, " +
+            $"BrokerPause={(RequiresBrokerPauseBeforeD0 ? "YES" : "NO")}, " +
             $"BusinessChannelSource={(BusinessChannel.HasValue ? "Resolver" : "ChannelCode")}, " +
             $"BUCP={Display(ProposedBucp)}, " +
             $"CMDPMT={Display(ProposedPaymentCommand)}, " +
@@ -354,7 +424,9 @@ namespace AutoActivator.Models
             $"PremiumSequence={FormatNullableNumber(PremiumSequence)}, " +
             $"PaymentMethod={Display(PaymentMethodCode)} (informational), " +
             $"PremiumGroupType={Display(PremiumGroupType)}, " +
-            $"FundFeatures={FundFeatureCount.ToString(CultureInfo.InvariantCulture)}, " +
+            $"ActiveFundFeatures={ActiveFundFeatureCount.ToString(CultureInfo.InvariantCulture)}, " +
+            $"HistoricalFundFeatures={HistoricalFundFeatureCount.ToString(CultureInfo.InvariantCulture)}, " +
+            $"FormulaFeatures={FormulaFeatureCount.ToString(CultureInfo.InvariantCulture)}, " +
             $"Branch={BranchClassification}, " +
             $"BranchSource={BranchDetectionSource}, " +
             $"RoutingStatus={RoutingStatus}, " +
@@ -379,7 +451,7 @@ namespace AutoActivator.Models
         public static string NormalizeChannelCode(string? value)
         {
             string normalized = NormalizeCode(value);
-            return normalized.Length == 1
+            return normalized.Length == 1 && char.IsDigit(normalized[0])
                 ? normalized.PadLeft(2, '0')
                 : normalized;
         }

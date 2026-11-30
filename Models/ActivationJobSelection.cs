@@ -5,7 +5,8 @@ namespace AutoActivator.Models
 {
     /// <summary>
     /// Sélection granulaire des jobs JCL et étapes SQL à exécuter lors d'une activation
-    /// (mode "LVCHAIN à la carte" : un seul job, un sous-ensemble ou la chaîne complète).
+    /// (mode "LVCHAIN à la carte" : un seul job, un sous-ensemble ou la chaîne complète,
+    /// filtré strictement par <see cref="Services.JclRoutingPolicyService"/> selon le profil contrat).
     /// </summary>
     public sealed class ActivationJobSelection
     {
@@ -45,7 +46,7 @@ namespace AutoActivator.Models
         public bool RunLi1j04d2 { get; set; } = true;
 
         // =============================================================
-        // CHAÎNE LVDQ & SQL VNI (BRANCHE 23 : FONDS & CONSOLIDATION)
+        // CHAÎNE LVDQ & SQL VNI (AVEC FONDS : B23 & C05 AVEC FONDS)
         // =============================================================
 
         /// <summary>
@@ -136,7 +137,7 @@ namespace AutoActivator.Models
             };
         }
 
-        public string ToShortSummary(bool includeBranch23 = true)
+        public IReadOnlyList<string> ToOrderedStepNames(bool includeBranch23 = true)
         {
             var parts = new List<string>();
             if (RunAddPrct) parts.Add("ADDPRCT");
@@ -154,6 +155,12 @@ namespace AutoActivator.Models
                 if (RunLvd1Pe01) parts.Add("LVD1PE01");
             }
 
+            return parts;
+        }
+
+        public string ToShortSummary(bool includeBranch23 = true)
+        {
+            IReadOnlyList<string> parts = ToOrderedStepNames(includeBranch23);
             return parts.Count == 0
                 ? "Aucun job sélectionné"
                 : string.Join(" -> ", parts);
@@ -164,7 +171,9 @@ namespace AutoActivator.Models
 
         public static ActivationJobSelection FullChain() => new();
 
-        public static ActivationJobSelection PremeliaOnly() => new()
+        public static ActivationJobSelection PremeliaOnly() => ForC01Branch21Full();
+
+        public static ActivationJobSelection ForC01Branch21Full() => new()
         {
             RunAddPrct = true,
             UseSqlPrctInsert = false,
@@ -176,6 +185,92 @@ namespace AutoActivator.Models
             RunBranch23SqlVni = false,
             RunLvdqFg01 = false,
             RunLvd1Pe01 = false
+        };
+
+        public static ActivationJobSelection ForC01Branch23Full(bool includeOptionalPe01 = false) => new()
+        {
+            RunAddPrct = true,
+            UseSqlPrctInsert = false,
+            RunLvpp06u = true,
+            RunLvpg22u = true,
+            RunLi1j04d0 = true,
+            RunLi1j04d2 = true,
+            RunLvdqFg03 = true,
+            RunBranch23SqlVni = true,
+            RunLvdqFg01 = true,
+            RunLvd1Pe01 = includeOptionalPe01
+        };
+
+        public static ActivationJobSelection ForC05WithoutFunds() => new()
+        {
+            RunAddPrct = false,
+            UseSqlPrctInsert = false,
+            RunLvpp06u = false,
+            RunLvpg22u = false,
+            RunLi1j04d0 = true,
+            RunLi1j04d2 = true,
+            RunLvdqFg03 = false,
+            RunBranch23SqlVni = false,
+            RunLvdqFg01 = false,
+            RunLvd1Pe01 = false
+        };
+
+        public static ActivationJobSelection ForC05WithFunds(bool includeOptionalPe01 = false) => new()
+        {
+            RunAddPrct = false,
+            UseSqlPrctInsert = false,
+            RunLvpp06u = false,
+            RunLvpg22u = false,
+            RunLi1j04d0 = true,
+            RunLi1j04d2 = true,
+            RunLvdqFg03 = true,
+            RunBranch23SqlVni = true,
+            RunLvdqFg01 = true,
+            RunLvd1Pe01 = includeOptionalPe01
+        };
+
+        public static ActivationJobSelection ForBrokerPreD0Only(bool useSqlPrctInsert = false) => new()
+        {
+            RunAddPrct = !useSqlPrctInsert,
+            UseSqlPrctInsert = useSqlPrctInsert,
+            RunLvpp06u = true,
+            RunLvpg22u = true,
+            RunLi1j04d0 = false,
+            RunLi1j04d2 = false,
+            RunLvdqFg03 = false,
+            RunBranch23SqlVni = false,
+            RunLvdqFg01 = false,
+            RunLvd1Pe01 = false
+        };
+
+        public static ActivationJobSelection ForBrokerC05PreD0Pause() => new()
+        {
+            RunAddPrct = false,
+            UseSqlPrctInsert = false,
+            RunLvpp06u = false,
+            RunLvpg22u = false,
+            RunLi1j04d0 = false,
+            RunLi1j04d2 = false,
+            RunLvdqFg03 = false,
+            RunBranch23SqlVni = false,
+            RunLvdqFg01 = false,
+            RunLvd1Pe01 = false
+        };
+
+        public static ActivationJobSelection ForBrokerResumeFromD0(
+            bool includeFundsAndVni,
+            bool includeOptionalPe01 = false) => new()
+        {
+            RunAddPrct = false,
+            UseSqlPrctInsert = false,
+            RunLvpp06u = false,
+            RunLvpg22u = false,
+            RunLi1j04d0 = true,
+            RunLi1j04d2 = true,
+            RunLvdqFg03 = includeFundsAndVni,
+            RunBranch23SqlVni = includeFundsAndVni,
+            RunLvdqFg01 = includeFundsAndVni,
+            RunLvd1Pe01 = includeFundsAndVni && includeOptionalPe01
         };
 
         public static ActivationJobSelection SkipAddPrct(bool includeBranch23 = true) => new()

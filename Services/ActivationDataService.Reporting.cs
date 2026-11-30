@@ -33,7 +33,7 @@ namespace AutoActivator.Services
             builder.AppendLine(
                 $"Final Status       : {GetStatusBadgeText(trace.FinalStatus)}");
             builder.AppendLine(
-                $"Branch Detected    : {trace.BranchDisplay} ({trace.BranchClassification})");
+                $"Profile Detected   : {trace.CategoryDisplay} ({trace.ProductCategory}) | Channel: {trace.DistributionChannel.ToChannelBadge()}");
             builder.AppendLine(
                 "=========================================================================================================");
             builder.AppendLine();
@@ -66,7 +66,8 @@ namespace AutoActivator.Services
                     $"EXCEL ROW #{trace.RowNum,-4} | " +
                     $"INPUT: {trace.RawInput,-16} | " +
                     $"CONTRACT: {trace.ResolvedContract,-15} | " +
-                    $"BRANCH: {trace.BranchDisplay,-10} | " +
+                    $"PROFILE: {trace.CategoryDisplay,-14} | " +
+                    $"CHANNEL: {trace.DistributionChannel.ToChannelBadge(),-6} | " +
                     $"STATUS: {GetStatusBadgeText(trace.FinalStatus)}");
                 builder.AppendLine(
                     "---------------------------------------------------------------------------------------------------------");
@@ -99,8 +100,8 @@ namespace AutoActivator.Services
             string fundsSynthesis = trace.Branch23Funds != null && trace.Branch23Funds.Count > 0
                 ? $"{string.Join(", ", trace.Branch23Funds)} ({DisplayValue(trace.Branch23FundsSource)})"
                 : trace.FundFeatureCount > 0
-                    ? $"Branche 23 ({trace.FundFeatureCount} feature(s) fonds détecté(s))"
-                    : "Aucun (Branche 21 Standard)";
+                    ? $"Avec fonds ({trace.FundFeatureCount} support(s) actif(s) détecté(s))"
+                    : "Aucun fonds actif";
             string consolidationDisplay = trace.Branch23ConsolidationDate.HasValue
                 ? trace.Branch23ConsolidationDate.Value.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture)
                 : DateTime.TryParseExact(trace.RunDate, new[] { "yyyyMMdd", "yyyy-MM-dd", "dd/MM/yyyy" }, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime parsedRunDate)
@@ -118,9 +119,11 @@ namespace AutoActivator.Services
             builder.AppendLine(
                 $"  • État LISA (NO_CNT)   : {trace.LisaInternalId}");
             builder.AppendLine(
-                $"  • Produit / Process    : {DisplayValue(trace.ProductCode)}  /  {DisplayValue(!string.IsNullOrWhiteSpace(trace.ProcessCode) ? trace.ProcessCode : trace.Channel)}  (ChannelCode ELIA : {DisplayValue(trace.EliaChannelCode)})");
+                $"  • Profil Produit       : {trace.CategoryDisplay}  (Produit : {DisplayValue(trace.ProductCode)}  /  Process : {DisplayValue(!string.IsNullOrWhiteSpace(trace.ProcessCode) ? trace.ProcessCode : trace.Channel)}  /  ChannelCode : {DisplayValue(trace.EliaChannelCode)})");
             builder.AppendLine(
-                $"  • Canal & Paiement     : {resolvedBusinessChannel}  ->  BUCP = {DisplayValue(trace.Bucp)} | CMDPMT = {DisplayValue(trace.Cmdpmt)} ({DisplayValue(!string.IsNullOrWhiteSpace(trace.RoutingRule) ? trace.RoutingRule : trace.RoutingDiagnostic)})");
+                $"  • Canal & Paiement     : {trace.DistributionChannel.ToChannelBadge()} ({resolvedBusinessChannel})  ->  BUCP = {DisplayValue(trace.Bucp)} | CMDPMT = {DisplayValue(trace.Cmdpmt)} ({DisplayValue(!string.IsNullOrWhiteSpace(trace.RoutingRule) ? trace.RoutingRule : trace.RoutingDiagnostic)})");
+            builder.AppendLine(
+                $"  • Séquence JCL prévue  : {DisplayValue(trace.PlannedJclSummary)}  |  Dernier JCL : {DisplayValue(trace.LastExecutedJcl)}  |  Prochain JCL : {DisplayValue(trace.NextPlannedJcl)}");
             builder.AppendLine(
                 $"  • Prime Brute / JCL    : {trace.RawPremium} € (Nette : {trace.NetPremium} €)  ->  AMOUNT = '{trace.FormattedAmount}'");
             builder.AppendLine(
@@ -128,7 +131,7 @@ namespace AutoActivator.Services
             builder.AppendLine(
                 $"  • Date N+2 (Consolid.) : {consolidationDisplay} (LVDQFG01 / VNI LV000GD0.LV.GFCRT0)");
             builder.AppendLine(
-                $"  • Branche & Fonds      : {trace.BranchDisplay} ({DisplayValue(!string.IsNullOrWhiteSpace(trace.BranchDetectionReason) ? trace.BranchDetectionReason : trace.Branch23Source)})  |  Fonds : {fundsSynthesis}");
+                $"  • Catégorie & Fonds    : {trace.CategoryDisplay} ({DisplayValue(!string.IsNullOrWhiteSpace(trace.BranchDetectionReason) ? trace.BranchDetectionReason : trace.Branch23Source)})  |  Fonds : {fundsSynthesis}");
             builder.AppendLine();
 
             builder.AppendLine("[1. CONTRACT IDENTITY & DATABASE RESOLUTION]");
@@ -155,11 +158,11 @@ namespace AutoActivator.Services
             builder.AppendLine($"  • ELIA ProductCode     : {DisplayValue(trace.ProductCode)}");
             builder.AppendLine($"  • ELIA ProcessCode     : {DisplayValue(trace.ProcessCode)}");
             builder.AppendLine($"  • ELIA ChannelCode     : {DisplayValue(trace.EliaChannelCode)}");
-            builder.AppendLine($"  • Business Channel     : {ResolveTraceBusinessChannel(trace.EliaChannelCode)}");
+            builder.AppendLine($"  • Business Channel     : {resolvedBusinessChannel}");
             builder.AppendLine($"  • Payment Routing Rule : {DisplayValue(trace.RoutingDiagnostic)}");
             builder.AppendLine($"  • ELIA App Channel     : {DisplayValue(trace.ApplicationChannelCode)}");
             builder.AppendLine($"  • ELIA Demand Status   : {DisplayValue(trace.DemandStatus)}");
-            builder.AppendLine($"  • Branch Classification: {trace.BranchDisplay} ({trace.BranchClassification})");
+            builder.AppendLine($"  • Product Category     : {trace.CategoryDisplay} ({trace.ProductCategory})");
             builder.AppendLine($"  • LISA Internal NO_CNT : {trace.LisaInternalId}");
             builder.AppendLine(
                 $"  • DB Premiums          : Gross: {trace.RawPremium} | Net: {trace.NetPremium} | " +
@@ -171,21 +174,21 @@ namespace AutoActivator.Services
             builder.AppendLine(
                 $"  • Target Environment   : {trace.Environment}000 | IMS: IM7{trace.EnvIms} | DB2: {trace.Q2Region}");
             builder.AppendLine($"  • ESCWA Server Node    : {trace.ServerNode}");
-            builder.AppendLine($"  • Process              : {trace.Channel}");
+            builder.AppendLine($"  • Process / Phase      : {trace.Channel} / {trace.ExecutionPhase}");
             builder.AppendLine($"  • Skip Prime           : {(trace.SkipPrime ? "YES" : "NO")}");
             builder.AppendLine(
                 $"  • Payment Parameters   : CUS='{trace.Cus}' | BUCP='{trace.Bucp}' | CMDPMT='{trace.Cmdpmt}' | User='{trace.Username}'");
             builder.AppendLine(
                 $"  • Routing Evidence     : ChannelCode={DisplayValue(trace.EliaChannelCode)} | " +
-                $"Canal={ResolveTraceBusinessChannel(trace.EliaChannelCode)} | Rule={DisplayValue(trace.RoutingDiagnostic)}");
+                $"Canal={resolvedBusinessChannel} | Rule={DisplayValue(trace.RoutingDiagnostic)}");
             builder.AppendLine($"  • FASTCTRL Dataset     : {trace.FastCtrlDsn}");
 
             builder.AppendLine(
                 trace.IsBranch23
                     ? branch23ActivationOnly
-                        ? $"  • Branch               : Branche 23 (YES) | Source: {trace.Branch23Source} | Mode: activation LISA uniquement"
-                        : $"  • Branch               : Branche 23 (YES) | Source: {trace.Branch23Source} | Consolidation: {trace.Branch23ConsolidationDate:yyyy-MM-dd}"
-                    : "  • Branch               : Branche 21 (Standard workflow only)");
+                        ? $"  • Category             : {trace.CategoryDisplay} (YES) | Source: {trace.Branch23Source} | Mode: activation LISA uniquement"
+                        : $"  • Category             : {trace.CategoryDisplay} (YES) | Source: {trace.Branch23Source} | Consolidation: {trace.Branch23ConsolidationDate:yyyy-MM-dd}"
+                    : $"  • Category             : {trace.CategoryDisplay} (Sans jobs fonds/VNI)");
 
             if (trace.IsBranch23 && !branch23ActivationOnly)
             {
@@ -193,9 +196,9 @@ namespace AutoActivator.Services
                     ? string.Join(", ", trace.Branch23Funds)
                     : "none resolved";
 
-                builder.AppendLine($"  • BR23 Funds           : {funds} | Source: {trace.Branch23FundsSource}");
+                builder.AppendLine($"  • Active Funds         : {funds} | Source: {trace.Branch23FundsSource}");
                 builder.AppendLine(
-                    $"  • BR23 Movement        : Last before FG03: {trace.Branch23LastMovementBefore?.ToString() ?? "N/A"} | " +
+                    $"  • Movement State       : Last before FG03: {trace.Branch23LastMovementBefore?.ToString() ?? "N/A"} | " +
                     $"New: {trace.Branch23MovementNumber?.ToString() ?? "N/A"} | {trace.Branch23MovementState}");
 
                 if (trace.Branch23NavSummary != null)
@@ -209,14 +212,28 @@ namespace AutoActivator.Services
 
             if (branch23ActivationOnly)
             {
-                builder.AppendLine("  • BR23 Funds / LVDQ     : NOT USED");
+                builder.AppendLine("  • Funds / LVDQ          : NOT USED");
                 builder.AppendLine("  • LI Sequence           : LI1J04D0 -> LI1J04D2 -> SCNTT0");
-                builder.AppendLine($"  • BR23 Result           : {trace.Branch23MovementState}");
+                builder.AppendLine($"  • Result                : {trace.Branch23MovementState}");
             }
 
             builder.AppendLine();
 
-            if (!string.Equals(trace.FinalStatus, "SUCCESS", StringComparison.OrdinalIgnoreCase))
+            if (trace.IsPausedForBrokerWeb)
+            {
+                builder.AppendLine("[3. PAUSE AUTOMATIQUE BROKER AVANT LI1J04D0]");
+                builder.AppendLine($"  • État Courant         : EN ATTENTE D'ACTIVATION MANUELLE WEB EXTERNE");
+                builder.AppendLine($"  • Mis en pause à       : {trace.PausedAt?.ToString("yyyy-MM-dd HH:mm:ss") ?? "-"}");
+                builder.AppendLine($"  • Dernière étape       : {DisplayValue(trace.LastExecutedJcl)}");
+                builder.AppendLine($"  • Reprise prévue à     : {DisplayValue(trace.NextPlannedJcl)} ({string.Join(" -> ", trace.DeferredBrokerPostWebSteps)})");
+                if (!string.IsNullOrWhiteSpace(trace.RecommendedAction))
+                {
+                    builder.AppendLine($"  • Action requise       : {trace.RecommendedAction}");
+                }
+                builder.AppendLine();
+            }
+            else if (!string.Equals(trace.FinalStatus, "SUCCESS", StringComparison.OrdinalIgnoreCase) &&
+                     !string.Equals(trace.FinalStatus, "PENDING_ASYNC_LISA_CREATION", StringComparison.OrdinalIgnoreCase))
             {
                 builder.AppendLine("[3. FAILURE DIAGNOSTICS & ROOT-CAUSE ANALYSIS]");
                 builder.AppendLine($"  • Failure Stage        : {trace.FailureStage}");
@@ -353,8 +370,8 @@ namespace AutoActivator.Services
             {
                 builder.AppendLine();
                 builder.AppendLine(trace.IsBranch23
-                    ? "[5. RAPPORT DÉTAILLÉ WORKFLOW BRANCHE 23 (SQL AVANT/APRÈS, FONDS, VNI & MOUVEMENTS)]"
-                    : "[5. RAPPORT DÉTAILLÉ DE CONTRÔLE SQL AVANT/APRÈS (BRANCHE 21)]");
+                    ? "[5. RAPPORT DÉTAILLÉ WORKFLOW AVEC FONDS (SQL AVANT/APRÈS, FONDS, VNI & MOUVEMENTS)]"
+                    : "[5. RAPPORT DÉTAILLÉ DE CONTRÔLE SQL AVANT/APRÈS (SANS FONDS)]");
                 foreach (string line in trace.Branch23ActivationReport.Replace("\r", string.Empty).Split('\n'))
                 {
                     builder.AppendLine($"  {line}");
@@ -369,7 +386,10 @@ namespace AutoActivator.Services
             return status switch
             {
                 "SUCCESS" => "SUCCESS (ACTIVATED)",
-                "ALREADY_ACTIVE" => "ALREADY ACTIVE (ADDPRCT RC=0008)",
+                "ALREADY_ACTIVE" => "ALREADY ACTIVE IN LISA",
+                "WAITING_BROKER_WEB" => "PAUSED BEFORE D0 (WAITING BROKER WEB ACTIVATION)",
+                "MISSING_IN_SCNTT0_AFTER_D2" => "MISSING IN SCNTT0 AFTER D2 (CHECK BROKER WEB ACTIVATION)",
+                "PENDING_ASYNC_LISA_CREATION" => "PENDING ASYNC LISA CREATION",
                 "CANCELLED" => "CANCELLED BY USER",
                 _ => "FAILED (NOT ACTIVATED)"
             };

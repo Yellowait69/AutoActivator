@@ -134,7 +134,7 @@ namespace AutoActivator.Services
     /// 03, 06, 07, 08, 09, 10, 11, 12, 14, 15, 16, 17, 19, 20, 21
     /// -> BUCP 80819 / CMDPMT H.
     ///
-    /// The historical 49797/X route is not selected automatically.
+    /// Process codes (C01, C02, C03, C05) are never accepted as channel codes.
     /// </summary>
     public sealed class ActivationRoutingService : IActivationRoutingService
     {
@@ -147,7 +147,7 @@ namespace AutoActivator.Services
             new(StringComparer.OrdinalIgnoreCase)
             {
                 "01", "02", "04", "05", "13", "18", "22", "23", "24",
-                "C02", "BANK"
+                "BANK"
             };
 
         private static readonly HashSet<string> BrokerChannelCodes =
@@ -155,7 +155,7 @@ namespace AutoActivator.Services
             {
                 "03", "06", "07", "08", "09", "10", "11", "12",
                 "14", "15", "16", "17", "19", "20", "21",
-                "C01", "C03", "BROKER_NEW_GEN"
+                "BROKER_NEW_GEN"
             };
 
         private static readonly ReadOnlyCollection<string> ReadOnlyBankChannelCodes =
@@ -424,7 +424,9 @@ namespace AutoActivator.Services
         public static string NormalizeChannelCode(string? channelCode)
         {
             string value = (channelCode ?? string.Empty).Trim();
-            return value.Length == 1 ? value.PadLeft(2, '0') : value;
+            return value.Length == 1 && char.IsDigit(value[0])
+                ? value.PadLeft(2, '0')
+                : value.ToUpperInvariant();
         }
 
         public static string NormalizeBucp(string? bucp)

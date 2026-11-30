@@ -21,7 +21,9 @@ namespace AutoActivator.Models
         FullActivation = 1,
         ResumeWithoutAddPrct = 2,
         AlreadyActive = 3,
-        Blocked = 4
+        Blocked = 4,
+        PauseBeforeD0ForBrokerWeb = 5,
+        ResumeBrokerFromD0 = 6
     }
 
     public sealed record ActivationPlanIssue(
@@ -55,7 +57,6 @@ namespace AutoActivator.Models
                     ["22"] = ActivationPaymentChannel.Bank,
                     ["23"] = ActivationPaymentChannel.Bank,
                     ["24"] = ActivationPaymentChannel.Bank,
-                    ["C02"] = ActivationPaymentChannel.Bank,
                     ["BANK"] = ActivationPaymentChannel.Bank,
 
                     ["03"] = ActivationPaymentChannel.BrokerNewGeneration,
@@ -73,10 +74,10 @@ namespace AutoActivator.Models
                     ["19"] = ActivationPaymentChannel.BrokerNewGeneration,
                     ["20"] = ActivationPaymentChannel.BrokerNewGeneration,
                     ["21"] = ActivationPaymentChannel.BrokerNewGeneration,
-                    ["C01"] = ActivationPaymentChannel.BrokerNewGeneration,
-                    ["C03"] = ActivationPaymentChannel.BrokerNewGeneration,
                     ["BROKER_NEW_GEN"] = ActivationPaymentChannel.BrokerNewGeneration
                 });
+
+        private ContractProductCategory? _productCategory;
 
         public ActivationInputMode InputMode { get; init; } =
             ActivationInputMode.SqlAutocomplete;
@@ -120,6 +121,16 @@ namespace AutoActivator.Models
         public ActivationPaymentChannel PaymentChannel { get; init; } =
             ActivationPaymentChannel.Unknown;
 
+        public DistributionChannel DistributionChannel =>
+            ContractProfileClassifier.ResolveDistributionChannel(
+                PaymentChannel,
+                ResolvedChannel,
+                ChannelCode,
+                Bucp,
+                PaymentCommand);
+
+        public bool IsBrokerChannel => DistributionChannel == DistributionChannel.Broker;
+
         public string ResolvedChannel => PaymentChannel switch
         {
             ActivationPaymentChannel.Bank => "BANK",
@@ -143,6 +154,8 @@ namespace AutoActivator.Models
 
         public string LisaInternalId { get; init; } = string.Empty;
         public int FundFeatureCount { get; init; }
+        public int HistoricalFundFeatureCount { get; init; }
+        public int FormulaFeatureCount { get; init; }
         public IReadOnlyList<string> ResolvedFunds { get; init; } = Array.Empty<string>();
         public string FundsSource { get; init; } = string.Empty;
         public ContractBranchClassification BranchClassification { get; init; } =
@@ -151,8 +164,36 @@ namespace AutoActivator.Models
             BranchDetectionSource.Unknown;
         public string BranchDetectionReason { get; init; } = string.Empty;
 
+        public ContractProductCategory ProductCategory
+        {
+            get => _productCategory ?? ContractProfileClassifier.ResolveCategory(
+                ProcessCode,
+                ProductCode,
+                FundFeatureCount,
+                ResolvedFunds,
+                forceWithFunds: ForceBranch23 ||
+                                (!ContractProfileClassifier.IsC05Process(ProcessCode) && IsBranch23));
+            init => _productCategory = value;
+        }
+
+        public string CategoryDisplay => ProductCategory.ToDisplayBadge(ProcessCode);
+
         public bool IsBranch23 { get; init; }
-        public string BranchDisplay => IsBranch23 ? "Branche 23" : "Branche 21";
+
+        public string BranchDisplay =>
+            ProductCategory.IsC05()
+                ? CategoryDisplay
+                : IsBranch23
+                    ? "Branche 23"
+                    : "Branche 21";
+
+        public bool RequiresBrokerPauseBeforeD0 =>
+            IsBrokerChannel &&
+            !IsAlreadyActive &&
+            ResumeStrategy != ActivationResumeStrategy.ResumeBrokerFromD0;
+
+        public string PlannedJclSummary { get; init; } = string.Empty;
+
         public DateTime ConsolidationDate => RunDate == default
             ? default
             : BankingCalendar.AddBankBusinessDays(RunDate, Settings.Branch23.ConsolidationBankBusinessDays);
@@ -188,7 +229,9 @@ namespace AutoActivator.Models
         public bool IsReadyForExecution =>
             !IsAlreadyActive &&
             (ResumeStrategy is ActivationResumeStrategy.FullActivation
-                or ActivationResumeStrategy.ResumeWithoutAddPrct) &&
+                or ActivationResumeStrategy.ResumeWithoutAddPrct
+                or ActivationResumeStrategy.PauseBeforeD0ForBrokerWeb
+                or ActivationResumeStrategy.ResumeBrokerFromD0) &&
             Validate().All(issue => !issue.IsBlocking);
 
         public Dictionary<string, string> CreateJclVariables()
@@ -306,9 +349,10 @@ namespace AutoActivator.Models
                     false));
             }
 
-            bool isC05Process = string.Equals(ProcessCode, "C05", StringComparison.OrdinalIgnoreCase);
+            bool isC05Process = ContractProfileClassifier.IsC05Process(ProcessCode);
+            bool isBrokerResume = ResumeStrategy == ActivationResumeStrategy.ResumeBrokerFromD0;
 
-            if (PremiumCandidateCount != 1 && !isC05Process)
+            if (PremiumCandidateCount != 1 && !isC05Process && !isBrokerResume)
             {
                 issues.Add(new ActivationPlanIssue(
                     "PREMIUM_CANDIDATE_COUNT_INVALID",
@@ -341,12 +385,22 @@ namespace AutoActivator.Models
                     true));
             }
 
-            if (GrossPremium <= 0m && !isC05Process)
+            if (GrossPremium <= 0m && !isC05Process && !isBrokerResume)
             {
                 issues.Add(new ActivationPlanIssue(
                     "PREMIUM_NOT_POSITIVE",
                     "Gross premium must be positive.",
                     true));
+            }
+
+            if (ProductCategory == ContractProductCategory.C05_WithFunds &&
+                (ResolvedFunds == null || ResolvedFunds.Count == 0) &&
+                FundFeatureCount > 0)
+            {
+                issues.Add(new ActivationPlanIssue(
+                    "C05_FUNDS_CODES_PENDING_RESOLUTION",
+                    "C05 contract has active fund features; exact fund codes will be verified before VNI/LVDQ.",
+                    false));
             }
 
             if (RunDate == default)
@@ -375,6 +429,16 @@ namespace AutoActivator.Models
                     false));
             }
 
+            if (RequiresBrokerPauseBeforeD0)
+            {
+                issues.Add(new ActivationPlanIssue(
+                    "BROKER_PAUSE_BEFORE_D0",
+                    ContractProfileClassifier.IsC05Process(ProcessCode)
+                        ? "Broker C05 contract: 0 JCL in Pass 1 -> automatic pause before LI1J04D0 for manual Web activation."
+                        : "Broker contract: Pass 1 runs pre-D0 billing only -> automatic pause before LI1J04D0 for manual Web activation.",
+                    false));
+            }
+
             if (InputMode == ActivationInputMode.SqlAutocompleteWithOverrides &&
                 Overrides.Count > 0)
             {
@@ -398,8 +462,10 @@ namespace AutoActivator.Models
             string fundsText = ResolvedFunds != null && ResolvedFunds.Count > 0
                 ? $"{string.Join(", ", ResolvedFunds)} ({FundsSource})"
                 : FundFeatureCount > 0
-                    ? $"Branche 23 ({FundFeatureCount} feature(s) fonds détecté(s))"
-                    : "Aucun (Branche 21 Standard)";
+                    ? $"Avec fonds ({FundFeatureCount} support(s) actif(s) détecté(s))"
+                    : HistoricalFundFeatureCount > 0
+                        ? $"Aucun fonds actif ({HistoricalFundFeatureCount} support(s) historique(s) clôturé(s))"
+                        : "Aucun fonds actif";
 
             string lisaStatus = !string.IsNullOrWhiteSpace(LisaInternalId) &&
                                 !string.Equals(LisaInternalId, "N/A", StringComparison.OrdinalIgnoreCase) &&
@@ -407,17 +473,29 @@ namespace AutoActivator.Models
                 ? $"DÉJÀ ACTIF EN LISA (NO_CNT = {LisaInternalId})"
                 : "NON ACTIF EN LISA (Prêt pour activation)";
 
+            string brokerModeText = IsBrokerChannel
+                ? (RequiresBrokerPauseBeforeD0
+                    ? "PAUSE AUTOMATIQUE AVANT LI1J04D0 (Activation manuelle Web requise avant Passe 2)"
+                    : "REPRISE BROKER DEPUIS LI1J04D0 (Passe 2)")
+                : "EXÉCUTION CONTINUE DE BOUT EN BOUT (Banque)";
+
+            string plannedSequence = string.IsNullOrWhiteSpace(PlannedJclSummary)
+                ? "-"
+                : PlannedJclSummary;
+
             return
                 $"Contrat (3-7-2)      : {ContractNumber}  |  JCL (9 chiffres / NO_CNT) : {MainframeContractNumber}{System.Environment.NewLine}" +
                 $"Demand ID / ELIA ID  : {DemandId}  /  UCON {EliaId}{System.Environment.NewLine}" +
                 $"État LISA actuel     : {lisaStatus}{System.Environment.NewLine}" +
-                $"Produit / Process    : {ProductCode}  /  {ProcessCode}  (ChannelCode ELIA : {ChannelCode}){System.Environment.NewLine}" +
-                $"Canal & Paiement     : {ResolvedChannel}  ->  BUCP = {NormalizeBucp(Bucp)} | CMDPMT = {PaymentCommand} ({RoutingRule}){System.Environment.NewLine}" +
-                $"Prime Brute / JCL    : {GrossPremium.ToString("0.00", CultureInfo.InvariantCulture)} €  ->  AMOUNT = {AmountJcl}{System.Environment.NewLine}" +
+                $"Profil Produit       : {CategoryDisplay}  (Produit : {ProductCode}  /  Process : {ProcessCode}  /  ChannelCode : {ChannelCode}){System.Environment.NewLine}" +
+                $"Canal & Paiement     : {DistributionChannel.ToChannelBadge()} ({ResolvedChannel})  ->  BUCP = {NormalizeBucp(Bucp)} | CMDPMT = {PaymentCommand} ({RoutingRule}){System.Environment.NewLine}" +
+                $"Mode d'exécution     : {brokerModeText}{System.Environment.NewLine}" +
+                $"Séquence JCL prévue  : {plannedSequence}{System.Environment.NewLine}" +
+                $"Prime Brute / JCL    : {GrossPremium.ToString("0.00", CultureInfo.InvariantCulture)} €  ->  AMOUNT = {(string.IsNullOrEmpty(AmountJcl) ? "(sans prime / C05)" : AmountJcl)}{System.Environment.NewLine}" +
                 $"Date N (Run Date)    : {(RunDate == default ? "-" : RunDate.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture))} ({RunDateSource}){System.Environment.NewLine}" +
                 $"Date N+2 (Consolid.) : {(ConsolidationDate == default ? "-" : ConsolidationDate.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture))} (LVDQFG01 / VNI LV000GD0.LV.GFCRT0){System.Environment.NewLine}" +
-                $"Branche & Fonds      : {BranchDisplay}  |  Fonds : {fundsText}{System.Environment.NewLine}" +
-                $"Diagnostic           : {Diagnostic}  |  Prêt : {(IsReadyForExecution ? "OUI" : IsAlreadyActive ? "CONTRAT DÉJÀ ACTIF (ou Consolidation BR23 seule)" : "NON")}" +
+                $"Catégorie & Fonds    : {CategoryDisplay}  |  Fonds : {fundsText}{System.Environment.NewLine}" +
+                $"Diagnostic           : {Diagnostic}  |  Prêt : {(IsReadyForExecution ? "OUI" : IsAlreadyActive ? "CONTRAT DÉJÀ ACTIF (ou Consolidation Fonds seule)" : "NON")}" +
                 (issues.Length == 0
                     ? string.Empty
                     : System.Environment.NewLine + issues);
@@ -484,9 +562,9 @@ namespace AutoActivator.Models
         public static string NormalizeChannelCode(string? channelCode)
         {
             string value = (channelCode ?? string.Empty).Trim();
-            return value.Length == 1
+            return value.Length == 1 && char.IsDigit(value[0])
                 ? value.PadLeft(2, '0')
-                : value;
+                : value.ToUpperInvariant();
         }
 
         public static string NormalizePaymentCommand(string? paymentCommand) =>

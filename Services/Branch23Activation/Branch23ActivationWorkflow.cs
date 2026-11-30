@@ -35,11 +35,13 @@ namespace AutoActivator.Services.Branch23Activation
             CancellationToken token);
     }
 
-    /// <summary>Final diagnostics of the Branch 23 activation workflow.</summary>
+    /// <summary>Final diagnostics of the unified activation workflow.</summary>
     public enum Branch23FinalDiagnostic
     {
         ACTIVATED,
         ALREADY_ACTIVE,
+        PAUSED_BEFORE_D0_FOR_BROKER,
+        MISSING_IN_SCNTT0_AFTER_D2,
         NOT_ACTIVATED,
         BLOCKED,
         AMBIGUOUS,
@@ -65,6 +67,7 @@ namespace AutoActivator.Services.Branch23Activation
     {
         // Identification
         public bool IsBranch23 { get; set; } = true;
+        public string ProductCategoryLabel { get; set; } = "-";
         public string DemandId { get; set; } = "-";
         public string EliaId { get; set; } = "-";
         public string ContractNumber372 { get; set; } = "-";
@@ -100,7 +103,7 @@ namespace AutoActivator.Services.Branch23Activation
         public string ScnttFinalRow { get; set; } = "-";
         public string BeforeAfterComparison { get; set; } = "-";
 
-        // Branch 23 Funds, VNI (LV000GD0.LV.GFCRT0 / GFEVT0) & LVDQ Movements (État 2 -> État 4)
+        // Funds, VNI (LV000GD0.LV.GFCRT0 / GFEVT0) & LVDQ Movements (État 2 -> État 4)
         public string FundsResolved { get; set; } = "-";
         public string FundsSource { get; set; } = "-";
         public string NavSummary { get; set; } = "-";
@@ -127,8 +130,12 @@ namespace AutoActivator.Services.Branch23Activation
         {
             var b = new StringBuilder();
             b.AppendLine(IsBranch23
-                ? "=== BRANCH 23 ACTIVATION & CONSOLIDATION REPORT ==="
-                : "=== BRANCH 21 STANDARD ACTIVATION & SQL CONTROL REPORT ===");
+                ? "=== UNIFIED ACTIVATION & FUNDS CONSOLIDATION REPORT (B23 / C05 AVEC FONDS) ==="
+                : "=== UNIFIED ACTIVATION & SQL CONTROL REPORT (B21 / C05 SANS FONDS) ===");
+            if (!string.IsNullOrWhiteSpace(ProductCategoryLabel) && ProductCategoryLabel != "-")
+            {
+                b.AppendLine($"Profil Produit       : {ProductCategoryLabel}");
+            }
             b.AppendLine($"Demand ID            : {DemandId}");
             b.AppendLine($"ELIA ID              : {EliaId}");
             b.AppendLine($"Contrat 3-7-2        : {ContractNumber372}");
@@ -151,7 +158,7 @@ namespace AutoActivator.Services.Branch23Activation
             b.AppendLine($"PE01                 : {Pe01?.ToString() ?? "-"} | {Pe01Detail}");
             if (IsBranch23)
             {
-                b.AppendLine($"Fonds BR23 résolus   : {FundsResolved} ({FundsSource})");
+                b.AppendLine($"Fonds résolus        : {FundsResolved} ({FundsSource})");
                 b.AppendLine($"VNI SQL (LV000GD0)   : {NavSummary}");
                 b.AppendLine($"Mvt après LVDQFG03   : {MovementStateAfterFg03}");
                 b.AppendLine($"Mvt après LVDQFG01   : {MovementStateAfterFg01}");
@@ -177,12 +184,10 @@ namespace AutoActivator.Services.Branch23Activation
     }
 
     /// <summary>
-    /// Workflow d'activation Branche 23 complet et modulable par cases à cocher :
-    /// 1. PREMELIA : ADDPRCT (ou SQL LV.PRCTT0) -> LVPP06U -> LVPG22U -> LI1J04D0 -> LI1J04D2
-    /// 2. LVDQ Seq 0 : LVDQFG03 (LVFG03U) à Date N -> Mouvement en État 2 dans LISA (F51LV)
-    /// 3. SQL VNI : LV000GD0.LV.GFCRT0 / LV.GFEVT0 de Date N à Date N+2
-    /// 4. LVDQ Seq 1 : LVDQFG01 (LVFG01U, STEP=1) à Date N+2 -> Consolidation Mouvement en État 4
-    /// 5. LVDQ Seq 3 : LVD1PE01 (LVPE01U, optionnel)
+    /// Workflow unifié d'activation (C01 B21, C01 B23, C05 Sans Fonds, C05 Avec Fonds)
+    /// avec gestion native des 2 passes Broker (pause avant LI1J04D0 en Passe 1,
+    /// reprise à partir de LI1J04D0 en Passe 2) et garde-fou LV.SCNTT0 immédiat post-LI1J04D2
+    /// avant toute opération SQL VNI ou LVDQ.
     /// </summary>
     public sealed class Branch23ActivationWorkflow
     {
@@ -400,7 +405,33 @@ namespace AutoActivator.Services.Branch23Activation
                 onProgress,
                 token,
                 defaultSelection,
-                prepareFundsAndVniAsync: null);
+                prepareFundsAndVniAsync: (Func<DateTime, DateTime, CancellationToken, Task<(IReadOnlyList<string> Funds, string Source, IReadOnlyList<string> NavSummary)>>?)null);
+        }
+
+        public Task<Branch23ActivationReport> RunAsync(
+            Branch23ActivationPlan plan,
+            IReadOnlyDictionary<string, string> baseVariables,
+            Action<string>? onProgress,
+            CancellationToken token,
+            ActivationJobSelection? jobSelection,
+            Func<DateTime, DateTime, CancellationToken, Task<(IReadOnlyList<string> Funds, string Source, IReadOnlyList<string> NavSummary)>>? prepareFundsAndVniAsync,
+            bool allowReplayWhenAlreadyActive = false)
+        {
+            Func<DateTime, DateTime, bool, CancellationToken, Task<(IReadOnlyList<string> Funds, string Source, IReadOnlyList<string> NavSummary)>>? adapted =
+                prepareFundsAndVniAsync == null
+                    ? null
+                    : (runDate, consolDate, _, ct) => prepareFundsAndVniAsync(runDate, consolDate, ct);
+
+            return RunAsync(
+                plan,
+                baseVariables,
+                onProgress,
+                token,
+                jobSelection,
+                adapted,
+                allowReplayWhenAlreadyActive: allowReplayWhenAlreadyActive,
+                pauseBeforeD0ForBrokerWeb: false,
+                requireImmediateScnttGuardAfterD2: plan.IsBranch23);
         }
 
         public async Task<Branch23ActivationReport> RunAsync(
@@ -409,8 +440,10 @@ namespace AutoActivator.Services.Branch23Activation
             Action<string>? onProgress,
             CancellationToken token,
             ActivationJobSelection? jobSelection,
-            Func<DateTime, DateTime, CancellationToken, Task<(IReadOnlyList<string> Funds, string Source, IReadOnlyList<string> NavSummary)>>? prepareFundsAndVniAsync,
-            bool allowReplayWhenAlreadyActive = false)
+            Func<DateTime, DateTime, bool, CancellationToken, Task<(IReadOnlyList<string> Funds, string Source, IReadOnlyList<string> NavSummary)>>? prepareFundsAndVniAsync,
+            bool allowReplayWhenAlreadyActive = false,
+            bool pauseBeforeD0ForBrokerWeb = false,
+            bool requireImmediateScnttGuardAfterD2 = false)
         {
             ArgumentNullException.ThrowIfNull(plan);
             ArgumentNullException.ThrowIfNull(baseVariables);
@@ -431,6 +464,8 @@ namespace AutoActivator.Services.Branch23Activation
                         selection,
                         prepareFundsAndVniAsync,
                         allowReplayWhenAlreadyActive,
+                        pauseBeforeD0ForBrokerWeb,
+                        requireImmediateScnttGuardAfterD2,
                         token)
                     .ConfigureAwait(false);
             }
@@ -456,12 +491,20 @@ namespace AutoActivator.Services.Branch23Activation
             Action<string>? onProgress,
             Branch23ActivationReport report,
             ActivationJobSelection selection,
-            Func<DateTime, DateTime, CancellationToken, Task<(IReadOnlyList<string> Funds, string Source, IReadOnlyList<string> NavSummary)>>? prepareFundsAndVniAsync,
+            Func<DateTime, DateTime, bool, CancellationToken, Task<(IReadOnlyList<string> Funds, string Source, IReadOnlyList<string> NavSummary)>>? prepareFundsAndVniAsync,
             bool allowReplayWhenAlreadyActive,
+            bool pauseBeforeD0ForBrokerWeb,
+            bool requireImmediateScnttGuardAfterD2,
             CancellationToken token)
         {
             report.IsBranch23 = plan.IsBranch23;
-            string logPrefix = plan.IsBranch23 ? "BR23: " : "B21: ";
+            report.ProductCategoryLabel = plan.ProductCategory != ContractProductCategory.Unknown
+                ? plan.ProductCategory.ToDetailedLabel(plan.ProcessCode)
+                : (plan.IsBranch23 ? "Branche 23" : "Branche 21");
+
+            string logPrefix = plan.ProductCategory != ContractProductCategory.Unknown
+                ? $"[{plan.ProductCategory.ToDisplayBadge(plan.ProcessCode)}] "
+                : (plan.IsBranch23 ? "BR23: " : "B21: ");
             void Log(string line) { report.Lines.Add(line); onProgress?.Invoke(logPrefix + line); }
 
             string start = plan.StartEnd.Start;
@@ -498,7 +541,11 @@ namespace AutoActivator.Services.Branch23Activation
             report.ConsolidationDate = consolidationDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             report.RunDateSource = plan.RunDate.Source;
             report.RunDateReason = plan.RunDate.Reason;
-            report.SelectedStepsSummary = selection.ToShortSummary(includeBranch23: plan.IsBranch23);
+            report.SelectedStepsSummary = pauseBeforeD0ForBrokerWeb
+                ? (selection.HasAnyBillingJob
+                    ? $"{selection.ToShortSummary(includeBranch23: false)} -> [PAUSE WEB BROKER AVANT LI1J04D0]"
+                    : "[PAUSE WEB BROKER AVANT LI1J04D0 (0 JCL pré-D0)]")
+                : selection.ToShortSummary(includeBranch23: plan.IsBranch23);
             report.EliaDates =
                 $"DateVersement={DisplayDate(plan.RunDate.PaymentDate)}; " +
                 $"DatePremierePrime={DisplayDate(plan.RunDate.FirstPremiumDate)}; " +
@@ -514,7 +561,6 @@ namespace AutoActivator.Services.Branch23Activation
             report.Bucp = variables["BUCP"];
             report.Cmdpmt = variables["CMDPMT"];
 
-            // Build evidence list for PREMELIA jobs + selected LVDQ jobs (when Branch 23)
             foreach (string job in JobOrder)
             {
                 string subJob = string.Equals(job, "LI1J04D0", StringComparison.OrdinalIgnoreCase)
@@ -597,7 +643,7 @@ namespace AutoActivator.Services.Branch23Activation
 
             bool alreadyActiveInScntt = false;
 
-            // ---------------- SCNTT0 before (100% shared B21 & B23)
+            // ---------------- SCNTT0 before (100% shared B21, B23 & C05)
             try
             {
                 var before = await _verifier.GetScnttRowsAsync(start, token).ConfigureAwait(false);
@@ -610,7 +656,7 @@ namespace AutoActivator.Services.Branch23Activation
                 {
                     if (allowReplayWhenAlreadyActive)
                     {
-                        Log("Contrat déjà actif dans SCNTT0 (C_ETAT_CNT=4) — mode Skip Prime / Rejeu actif : exécution effective des étapes sélectionnées.");
+                        Log("Contrat déjà actif dans SCNTT0 (C_ETAT_CNT=4) — mode Skip Prime / Rejeu explicite : exécution effective des étapes sélectionnées.");
                     }
                     else
                     {
@@ -632,8 +678,23 @@ namespace AutoActivator.Services.Branch23Activation
                             return;
                         }
 
-                        Log("Contrat déjà actif dans SCNTT0 (C_ETAT_CNT=4) : les jobs PREMELIA sont ignorés, poursuite vers les étapes Branche 23 (LVDQ / VNI).");
+                        Log("Contrat déjà actif dans SCNTT0 (C_ETAT_CNT=4) : les jobs PREMELIA sont ignorés, poursuite vers les étapes Fonds (LVDQ / VNI).");
                     }
+                }
+                else if (selection.IsBranch23OnlySelection)
+                {
+                    // Garde-fou : ne jamais lancer LVDQ / VNI seuls si le contrat n'est pas actif dans LV.SCNTT0
+                    report.ScnttFinalStatus = ContractActivationStatus.NOT_ACTIVATED;
+                    report.ScnttFinalDetail = before.Count == 0
+                        ? "Absent de LV.SCNTT0 avant exécution LVDQ seule"
+                        : $"Contrat non actif (C_ETAT_CNT={before[0].State}) dans LV.SCNTT0 avant exécution LVDQ seule";
+                    report.ScnttFinalRow = before.Count == 0 ? "ABSENT_FROM_SCNTT0" : RowText(before[0]);
+                    Finish(
+                        report,
+                        Branch23FinalDiagnostic.MISSING_IN_SCNTT0_AFTER_D2,
+                        "MISSING_IN_SCNTT0_AFTER_D2",
+                        "Absent de SCNTT0 — le contrat doit être actif (C_ETAT_CNT=4) dans LV.SCNTT0 avant toute exécution VNI / LVDQ.");
+                    return;
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -642,9 +703,29 @@ namespace AutoActivator.Services.Branch23Activation
                 report.Warnings.Add("SCNTT0 avant workflow non lisible: la comparaison avant/après sera incomplète.");
             }
 
+            // Cas Broker C05 en Passe 1 : 0 JCL avant LI1J04D0 -> mise en pause immédiate pour activation Web
+            if (!alreadyActiveInScntt && pauseBeforeD0ForBrokerWeb && !selection.HasAnyStep)
+            {
+                report.AddprctSkipped = true;
+                report.Jobs[0].Status = "SkippedC05NoBilling";
+                report.Jobs[1].Status = "SkippedC05NoBilling";
+                report.Jobs[2].Status = "SkippedC05NoBilling";
+                report.Jobs[3].Status = "PausedBeforeD0ForBrokerWeb";
+                report.Jobs[4].Status = "PausedBeforeD0ForBrokerWeb";
+                report.BeforeAfterComparison = "En pause avant LI1J04D0 (attente activation manuelle Web Broker)";
+                Log("Contrat Broker C05 validé en pré-analyse SQL (0 JCL pré-D0) : mise en pause automatique avant LI1J04D0.");
+                Finish(
+                    report,
+                    Branch23FinalDiagnostic.PAUSED_BEFORE_D0_FOR_BROKER,
+                    "BROKER_WEB_ACTIVATION_REQUIRED",
+                    "En attente d'activation manuelle sur la page Web externe avant lancement de LI1J04D0 / LI1J04D2.");
+                return;
+            }
+
+            bool scnttConfirmedAfterD2 = alreadyActiveInScntt;
+
             // ============================================================
-            // PHASE 1 & 2 : SOCLE COMMUN B21 & B23
-            // (ADDPRCT / SQL PRCTT0 -> LVPP06U -> LVPG22U -> LI1J04D0 -> LI1J04D2)
+            // PHASE 1 & 2 : SOCLE COMMUN (FACTURATION PRÉ-D0 PUIS LI1J04D0 / LI1J04D2)
             // ============================================================
             if (!alreadyActiveInScntt && selection.HasAnyPremeliaJob)
             {
@@ -758,8 +839,8 @@ namespace AutoActivator.Services.Branch23Activation
                                                 report.AssignmentDetail =
                                                     $"PRIST0={existingPrist.PremiumCount}; PECHT0={existingPrist.ReceiptCount} (prime déjà affectée)";
                                                 report.Warnings.Add(
-                                                    "ADDPRCT RC=0008 mais prime et quittance déjà présentes dans PRIST0/PECHT0 : reprise directe vers LI1J04D0.");
-                                                Log("Reprise sur ADDPRCT RC=0008 : PRIST0/PECHT0 déjà alimentés, poursuite vers LI1J04D0.");
+                                                    "ADDPRCT RC=0008 mais prime et quittance déjà présentes dans PRIST0/PECHT0 : reprise directe vers l'étape suivante.");
+                                                Log("Reprise sur ADDPRCT RC=0008 : PRIST0/PECHT0 déjà alimentés.");
                                                 break;
                                             }
                                         }
@@ -804,8 +885,8 @@ namespace AutoActivator.Services.Branch23Activation
                 else
                 {
                     report.AddprctSkipped = true;
-                    report.Jobs[0].Status = "SkippedByUserSelection";
-                    Log("ADDPRCT ignoré (Skip Prime / C05 / sélection personnalisée).");
+                    report.Jobs[0].Status = "SkippedByRoutingPolicy";
+                    Log("ADDPRCT ignoré (C05 / Reprise Broker / Skip Prime / sélection personnalisée).");
                 }
 
                 // ---------------- LVPP06U, LVPG22U
@@ -817,7 +898,7 @@ namespace AutoActivator.Services.Branch23Activation
                     }
                     else
                     {
-                        report.Jobs[1].Status = "SkippedByUserSelection";
+                        report.Jobs[1].Status = "SkippedByRoutingPolicy";
                     }
 
                     if (selection.RunLvpg22u)
@@ -826,7 +907,7 @@ namespace AutoActivator.Services.Branch23Activation
                     }
                     else
                     {
-                        report.Jobs[2].Status = "SkippedByUserSelection";
+                        report.Jobs[2].Status = "SkippedByRoutingPolicy";
                     }
                 }
 
@@ -861,6 +942,23 @@ namespace AutoActivator.Services.Branch23Activation
                     }
                 }
 
+                // =========================================================================
+                // VERROU BROKER PASSE 1 : Arrêt automatique strict AVANT LI1J04D0
+                // =========================================================================
+                if (pauseBeforeD0ForBrokerWeb)
+                {
+                    report.Jobs[3].Status = "PausedBeforeD0ForBrokerWeb";
+                    report.Jobs[4].Status = "PausedBeforeD0ForBrokerWeb";
+                    report.BeforeAfterComparison = "Jobs pré-D0 terminés -> En pause avant LI1J04D0 (attente activation Web Broker)";
+                    Log("Jobs préalables Broker terminés avec succès : arrêt automatique avant LI1J04D0 pour activation manuelle Web.");
+                    Finish(
+                        report,
+                        Branch23FinalDiagnostic.PAUSED_BEFORE_D0_FOR_BROKER,
+                        "BROKER_WEB_ACTIVATION_REQUIRED",
+                        "Jobs préalables à D0 exécutés avec succès ; en attente d'activation manuelle sur la page Web externe avant relance LI1J04D0 / LI1J04D2.");
+                    return;
+                }
+
                 // ---------------- PE01
                 Pe01CheckResult pe01;
                 try { pe01 = await _pe01.CheckAsync(start, token).ConfigureAwait(false); }
@@ -886,7 +984,7 @@ namespace AutoActivator.Services.Branch23Activation
                 }
                 else
                 {
-                    report.Jobs[3].Status = "SkippedByUserSelection";
+                    report.Jobs[3].Status = "SkippedByRoutingPolicy";
                 }
 
                 if (selection.RunLi1j04d2)
@@ -895,40 +993,239 @@ namespace AutoActivator.Services.Branch23Activation
                 }
                 else
                 {
-                    report.Jobs[4].Status = "SkippedByUserSelection";
+                    report.Jobs[4].Status = "SkippedByRoutingPolicy";
                 }
             }
             else if (!alreadyActiveInScntt)
             {
                 for (int i = 0; i < 5; i++)
                 {
-                    report.Jobs[i].Status = "SkippedByUserSelection";
+                    report.Jobs[i].Status = "SkippedByRoutingPolicy";
+                }
+            }
+
+            // =========================================================================
+            // RÈGLE DE SÉCURITÉ 1 : GARDE-FOU LV.SCNTT0 IMMÉDIAT APRÈS LI1J04D2
+            // (Exécuté AVANT toute opération SQL VNI, LVDQFG03, LVDQFG01 ou LVD1PE01)
+            // =========================================================================
+            bool mustEnforceStrictScnttBeforeFunds =
+                requireImmediateScnttGuardAfterD2 ||
+                plan.ExecutionPhase == ActivationExecutionPhase.BrokerResumeFromD0 ||
+                (plan.IsBranch23 && selection.HasAnyBranch23Step);
+
+            if (!alreadyActiveInScntt && (selection.RunLi1j04d2 || mustEnforceStrictScnttBeforeFunds))
+            {
+                try
+                {
+                    int maxScnttChecks = selection.RunLi1j04d2 ? 8 : 1;
+                    IReadOnlyList<ScnttRow> afterD2Scntt = Array.Empty<ScnttRow>();
+
+                    for (int check = 1; check <= maxScnttChecks; check++)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        afterD2Scntt = await _verifier.GetScnttRowsAsync(start, token).ConfigureAwait(false);
+
+                        if (afterD2Scntt.Count > 1)
+                        {
+                            break;
+                        }
+
+                        if (afterD2Scntt.Count == 1)
+                        {
+                            var interim = Branch23ActivationResolver.EvaluateScntt(afterD2Scntt, report.ScnttStateBefore);
+                            if (interim.Status is ContractActivationStatus.ACTIVATED or ContractActivationStatus.BLOCKED or ContractActivationStatus.AMBIGUOUS ||
+                                HasScnttErrorOrBlockFlags(afterD2Scntt[0]))
+                            {
+                                break;
+                            }
+                        }
+
+                        if (check < maxScnttChecks)
+                        {
+                            Log($"Vérification LV.SCNTT0 post-LI1J04D2 ({check}/{maxScnttChecks})...");
+                            await Task.Delay(2000, token).ConfigureAwait(false);
+                        }
+                    }
+
+                    if (afterD2Scntt.Count > 1)
+                    {
+                        var evaluated = Branch23ActivationResolver.EvaluateScntt(afterD2Scntt, report.ScnttStateBefore);
+                        report.ScnttFinalStatus = evaluated.Status;
+                        report.ScnttFinalDetail = evaluated.Detail;
+                        Finish(report, Branch23FinalDiagnostic.AMBIGUOUS, "LISA_SCNTT0_AMBIGUOUS", evaluated.Detail);
+                        return;
+                    }
+
+                    if (afterD2Scntt.Count == 1)
+                    {
+                        var evaluated = Branch23ActivationResolver.EvaluateScntt(afterD2Scntt, report.ScnttStateBefore);
+                        report.ScnttFinalStatus = evaluated.Status;
+                        report.ScnttFinalDetail = evaluated.Detail;
+                        report.ScnttFinalRow = RowText(afterD2Scntt[0]);
+                        report.BeforeAfterComparison = $"Avant={report.ScnttStateBefore ?? "absent"} -> Après D2=C_ETAT_CNT={afterD2Scntt[0].State}";
+
+                        if (evaluated.Status == ContractActivationStatus.BLOCKED ||
+                            evaluated.Status == ContractActivationStatus.AMBIGUOUS ||
+                            HasScnttErrorOrBlockFlags(afterD2Scntt[0]))
+                        {
+                            Finish(
+                                report,
+                                evaluated.Status == ContractActivationStatus.AMBIGUOUS
+                                    ? Branch23FinalDiagnostic.AMBIGUOUS
+                                    : Branch23FinalDiagnostic.BLOCKED,
+                                "LISA_SCNTT0_BLOCKED",
+                                $"Contrat bloqué ou rejeté dans LV.SCNTT0 après D2 : {evaluated.Detail} ({report.ScnttFinalRow}).");
+                            return;
+                        }
+
+                        if (evaluated.Status == ContractActivationStatus.ACTIVATED)
+                        {
+                            scnttConfirmedAfterD2 = true;
+                            Log($"Garde-fou LV.SCNTT0 post-D2 confirmé : NO_CNT={start} actif (C_ETAT_CNT=4, non bloqué).");
+                        }
+                        else if (mustEnforceStrictScnttBeforeFunds)
+                        {
+                            if (fg03Evidence != null) fg03Evidence.Status = "BlockedMissingInScnttAfterD2";
+                            if (fg01Evidence != null) fg01Evidence.Status = "BlockedMissingInScnttAfterD2";
+                            if (pe01Evidence != null) pe01Evidence.Status = "BlockedMissingInScnttAfterD2";
+                            report.ScnttFinalStatus = ContractActivationStatus.NOT_ACTIVATED;
+                            report.ScnttFinalDetail = $"Contrat présent dans LV.SCNTT0 mais C_ETAT_CNT={afterD2Scntt[0].State} (!= 4) après D2 — vérifier l'activation Web.";
+                            Finish(
+                                report,
+                                Branch23FinalDiagnostic.MISSING_IN_SCNTT0_AFTER_D2,
+                                "MISSING_IN_SCNTT0_AFTER_D2",
+                                "Absent de SCNTT0 après D2 — vérifier l'activation Web");
+                            return;
+                        }
+                        else
+                        {
+                            report.ScnttFinalStatus = ContractActivationStatus.PENDING_ASYNC_LISA_CREATION;
+                            report.Warnings.Add($"LV.SCNTT0 présent avec C_ETAT_CNT={afterD2Scntt[0].State} (synchronisation asynchrone en cours).");
+                        }
+                    }
+                    else
+                    {
+                        if (mustEnforceStrictScnttBeforeFunds)
+                        {
+                            if (fg03Evidence != null) fg03Evidence.Status = "BlockedMissingInScnttAfterD2";
+                            if (fg01Evidence != null) fg01Evidence.Status = "BlockedMissingInScnttAfterD2";
+                            if (pe01Evidence != null) pe01Evidence.Status = "BlockedMissingInScnttAfterD2";
+                            report.ScnttFinalStatus = ContractActivationStatus.NOT_ACTIVATED;
+                            report.ScnttFinalDetail = "Absent de SCNTT0 après D2 — vérifier l'activation Web";
+                            report.ScnttFinalRow = "ABSENT_FROM_SCNTT0_AFTER_D2";
+                            report.BeforeAfterComparison = $"Avant={report.ScnttStateBefore ?? "absent"} -> Après D2=absent (VNI/LVDQ non soumis)";
+                            Finish(
+                                report,
+                                Branch23FinalDiagnostic.MISSING_IN_SCNTT0_AFTER_D2,
+                                "MISSING_IN_SCNTT0_AFTER_D2",
+                                "Absent de SCNTT0 après D2 — vérifier l'activation Web");
+                            return;
+                        }
+
+                        report.ScnttFinalStatus = ContractActivationStatus.PENDING_ASYNC_LISA_CREATION;
+                        report.ScnttFinalDetail = "Propagation LISA asynchrone en cours (LI1J04D3 via INTRDR).";
+                        report.ScnttFinalRow = "PENDING_ASYNC_LISA_CREATION";
+                        report.BeforeAfterComparison = "Séquence technique terminée avec succès.";
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    if (mustEnforceStrictScnttBeforeFunds)
+                    {
+                        Finish(
+                            report,
+                            Branch23FinalDiagnostic.TECHNICAL_FAILURE,
+                            "SCNTT0_GUARD_SQL_ERROR",
+                            $"Impossible de vérifier le garde-fou LV.SCNTT0 après LI1J04D2 ({ex.Message}) ; VNI et LVDQ bloqués par sécurité.");
+                        return;
+                    }
+
+                    report.ScnttFinalStatus = null;
+                    report.ScnttFinalDetail = "NOT_CHECKED: " + ex.Message;
+                    report.ScnttFinalRow = "SCNTT0_NOT_CHECKED";
                 }
             }
 
             // ============================================================
-            // PHASE 3 : EXTENSION EXCLUSIVE BRANCHE 23 (FONDS, VNI & CONSOLIDATION LVDQ)
+            // PHASE 3 : EXTENSION EXCLUSIVE PROFILS AVEC FONDS (C01_B23 & C05_WithFunds)
+            // (Exécutée uniquement si LV.SCNTT0 est confirmé actif C_ETAT_CNT=4 ET >= 1 fonds résolu)
             // ============================================================
             if (plan.IsBranch23 && selection.HasAnyBranch23Step)
             {
+                if (!scnttConfirmedAfterD2)
+                {
+                    Finish(
+                        report,
+                        Branch23FinalDiagnostic.MISSING_IN_SCNTT0_AFTER_D2,
+                        "MISSING_IN_SCNTT0_AFTER_D2",
+                        "Absent de SCNTT0 après D2 — vérifier l'activation Web");
+                    return;
+                }
+
                 var verifiedVniFunds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                // 1) Préparation VNI initiale avant LVDQFG03 (si SQL VNI coché)
-                if (selection.RunBranch23SqlVni && prepareFundsAndVniAsync != null)
+                // 1) Vérification obligatoire des fonds actifs (+ insertion SQL VNI si cochée) AVANT LVDQFG03
+                if (prepareFundsAndVniAsync != null)
                 {
-                    Log($"Préparation SQL VNI dans LV000GD0 (LV.GFCRT0 / GFEVT0) de {report.RunDate} (Date N) à {report.ConsolidationDate} (Date N+2)...");
-                    var vniResult = await prepareFundsAndVniAsync(runDate, consolidationDate, token).ConfigureAwait(false);
+                    if (selection.RunBranch23SqlVni)
+                    {
+                        Log($"Préparation SQL VNI dans LV000GD0 (LV.GFCRT0 / GFEVT0) de {report.RunDate} (Date N) à {report.ConsolidationDate} (Date N+2)...");
+                    }
+                    else
+                    {
+                        Log("Contrôle de présence des codes fonds avant soumission de la chaîne LVDQ...");
+                    }
+
+                    var vniResult = await prepareFundsAndVniAsync(
+                            runDate,
+                            consolidationDate,
+                            selection.RunBranch23SqlVni,
+                            token)
+                        .ConfigureAwait(false);
+
                     foreach (string f in vniResult.Funds)
                     {
                         if (!string.IsNullOrWhiteSpace(f))
                             verifiedVniFunds.Add(f.Trim());
                     }
-                    report.FundsResolved = vniResult.Funds.Count > 0 ? string.Join(", ", vniResult.Funds) : "Aucun fonds résolu";
+
+                    if (verifiedVniFunds.Count == 0)
+                    {
+                        if (fg03Evidence != null) fg03Evidence.Status = "BlockedNoFundsResolved";
+                        if (fg01Evidence != null) fg01Evidence.Status = "BlockedNoFundsResolved";
+                        if (pe01Evidence != null) pe01Evidence.Status = "BlockedNoFundsResolved";
+                        report.FundsResolved = "Aucun fonds résolu (0)";
+                        report.FundsSource = vniResult.Source;
+                        Finish(
+                            report,
+                            Branch23FinalDiagnostic.BLOCKED,
+                            "FUNDS_NOT_RESOLVED_FOR_LVDQ",
+                            "Sécurité routage JCL : aucun code fonds actif n'a été résolu dans ELIA (TB5UGFF/TB5UPRF/TB5UFML) ni dans LISA (FMVDT0) ; SQL VNI et LVDQ bloqués.");
+                        return;
+                    }
+
+                    report.FundsResolved = string.Join(", ", verifiedVniFunds.OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
                     report.FundsSource = vniResult.Source;
-                    report.NavSummary = vniResult.NavSummary.Count > 0
-                        ? string.Join(" | ", vniResult.NavSummary)
-                        : "VNI vérifiées";
-                    Log($"Fonds BR23={report.FundsResolved} ({report.FundsSource}) | VNI={report.NavSummary}");
+                    report.NavSummary = selection.RunBranch23SqlVni
+                        ? (vniResult.NavSummary.Count > 0 ? string.Join(" | ", vniResult.NavSummary) : "VNI vérifiées")
+                        : "SQL VNI ignoré (case décochée)";
+                    Log($"Fonds actifs={report.FundsResolved} ({report.FundsSource}) | VNI={report.NavSummary}");
+                }
+                else
+                {
+                    if (fg03Evidence != null) fg03Evidence.Status = "BlockedNoFundsResolver";
+                    if (fg01Evidence != null) fg01Evidence.Status = "BlockedNoFundsResolver";
+                    if (pe01Evidence != null) pe01Evidence.Status = "BlockedNoFundsResolver";
+                    Finish(
+                        report,
+                        Branch23FinalDiagnostic.BLOCKED,
+                        "FUNDS_NOT_RESOLVED_FOR_LVDQ",
+                        "Sécurité routage JCL : aucun résolveur de fonds disponible pour confirmer les supports avant LVDQ ; chaîne LVDQ bloquée.");
+                    return;
                 }
 
                 // 2) Créer le mouvement via LVDQFG03 (LVFG03U) à la date de création (Date N)
@@ -948,14 +1245,18 @@ namespace AutoActivator.Services.Branch23Activation
                     report.MovementStateAfterFg03 = "LVDQFG03 non exécuté (case décochée)";
                 }
 
-                // 3) Ré-exécution SQL VNI uniquement si aucun fonds n'avait été vérifié avant LVDQFG03
-                //    ou si LVDQFG03 a révélé un nouveau code fonds dans LV000FD0.LV.FMVDT0
+                // 3) Ré-exécution SQL VNI uniquement si LVDQFG03 a révélé un code fonds supplémentaire dans LV000FD0.LV.FMVDT0
                 bool hasUnverifiedLisaFunds = discoveredLisaFundsAfterFg03.Any(f => !verifiedVniFunds.Contains(f));
                 if (selection.RunBranch23SqlVni &&
                     prepareFundsAndVniAsync != null &&
-                    (verifiedVniFunds.Count == 0 || hasUnverifiedLisaFunds))
+                    hasUnverifiedLisaFunds)
                 {
-                    var vniResultAfterFg03 = await prepareFundsAndVniAsync(runDate, consolidationDate, token).ConfigureAwait(false);
+                    var vniResultAfterFg03 = await prepareFundsAndVniAsync(
+                            runDate,
+                            consolidationDate,
+                            true,
+                            token)
+                        .ConfigureAwait(false);
                     if (vniResultAfterFg03.Funds.Count > 0)
                     {
                         report.FundsResolved = string.Join(", ", vniResultAfterFg03.Funds);
@@ -989,97 +1290,6 @@ namespace AutoActivator.Services.Branch23Activation
                     Log($"Soumission LVD1PE01 (LVPE01U, GBT=FP01) à Date N+2 DRUN={pe01Vars["DRUN"]}...");
                     await RunJobAsync(pe01Evidence, pe01Vars, token).ConfigureAwait(false);
                 }
-            }
-
-            // ============================================================
-            // CONTRÔLE FINAL LISA SCNTT0 (100% PARTAGÉ B21 & B23)
-            // ============================================================
-            try
-            {
-                int maxScnttChecks = (!alreadyActiveInScntt && selection.RunLi1j04d2) ? 8 : 1;
-                IReadOnlyList<ScnttRow> afterScntt = Array.Empty<ScnttRow>();
-
-                for (int check = 1; check <= maxScnttChecks; check++)
-                {
-                    token.ThrowIfCancellationRequested();
-                    afterScntt = await _verifier.GetScnttRowsAsync(start, token).ConfigureAwait(false);
-
-                    if (afterScntt.Count > 1)
-                    {
-                        break;
-                    }
-
-                    if (afterScntt.Count == 1)
-                    {
-                        var interim = Branch23ActivationResolver.EvaluateScntt(afterScntt, report.ScnttStateBefore);
-                        if (interim.Status is ContractActivationStatus.ACTIVATED or ContractActivationStatus.BLOCKED or ContractActivationStatus.AMBIGUOUS ||
-                            HasScnttErrorOrBlockFlags(afterScntt[0]))
-                        {
-                            break;
-                        }
-                    }
-
-                    if (check < maxScnttChecks)
-                    {
-                        Log($"Attente synchronisation IMS LI1J04D3 dans LV.SCNTT0 ({check}/{maxScnttChecks})...");
-                        await Task.Delay(2000, token).ConfigureAwait(false);
-                    }
-                }
-
-                if (afterScntt.Count > 1)
-                {
-                    var evaluated = Branch23ActivationResolver.EvaluateScntt(afterScntt, report.ScnttStateBefore);
-                    report.ScnttFinalStatus = evaluated.Status;
-                    report.ScnttFinalDetail = evaluated.Detail;
-                    Finish(report, Branch23FinalDiagnostic.AMBIGUOUS, "LISA_SCNTT0_AMBIGUOUS", evaluated.Detail);
-                    return;
-                }
-
-                if (afterScntt.Count == 1)
-                {
-                    var evaluated = Branch23ActivationResolver.EvaluateScntt(afterScntt, report.ScnttStateBefore);
-                    report.ScnttFinalStatus = evaluated.Status;
-                    report.ScnttFinalDetail = evaluated.Detail;
-                    report.ScnttFinalRow = RowText(afterScntt[0]);
-                    report.BeforeAfterComparison = $"Avant={report.ScnttStateBefore ?? "absent"} -> Après=C_ETAT_CNT={afterScntt[0].State}";
-
-                    if (evaluated.Status == ContractActivationStatus.BLOCKED ||
-                        evaluated.Status == ContractActivationStatus.AMBIGUOUS ||
-                        HasScnttErrorOrBlockFlags(afterScntt[0]))
-                    {
-                        Finish(
-                            report,
-                            evaluated.Status == ContractActivationStatus.AMBIGUOUS
-                                ? Branch23FinalDiagnostic.AMBIGUOUS
-                                : Branch23FinalDiagnostic.BLOCKED,
-                            "LISA_SCNTT0_BLOCKED",
-                            $"Contrat bloqué ou rejeté dans LV.SCNTT0 : {evaluated.Detail} ({report.ScnttFinalRow}).");
-                        return;
-                    }
-
-                    if (evaluated.Status != ContractActivationStatus.ACTIVATED)
-                    {
-                        report.ScnttFinalStatus = ContractActivationStatus.PENDING_ASYNC_LISA_CREATION;
-                        report.Warnings.Add($"LV.SCNTT0 présent avec C_ETAT_CNT={afterScntt[0].State} (synchronisation asynchrone en cours).");
-                    }
-                }
-                else
-                {
-                    report.ScnttFinalStatus = ContractActivationStatus.PENDING_ASYNC_LISA_CREATION;
-                    report.ScnttFinalDetail = "Propagation LISA asynchrone en cours (LI1J04D3 via INTRDR).";
-                    report.ScnttFinalRow = "PENDING_ASYNC_LISA_CREATION";
-                    report.BeforeAfterComparison = "Séquence technique terminée avec succès.";
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                report.ScnttFinalStatus = null;
-                report.ScnttFinalDetail = "NOT_CHECKED: " + ex.Message;
-                report.ScnttFinalRow = "SCNTT0_NOT_CHECKED";
             }
 
             Finish(
@@ -1190,7 +1400,9 @@ namespace AutoActivator.Services.Branch23Activation
                 report,
                 diagnostic == Branch23FinalDiagnostic.CANCELLED
                     ? "Cancelled"
-                    : "NotExecuted");
+                    : diagnostic == Branch23FinalDiagnostic.PAUSED_BEFORE_D0_FOR_BROKER
+                        ? "DeferredBrokerResume"
+                        : "NotExecuted");
             report.FinalDiagnostic = diagnostic;
             report.FailureCode = code ?? string.Empty;
             report.FinalReason = reason ?? string.Empty;

@@ -3,10 +3,12 @@ using System.Windows.Controls;
 namespace AutoActivator.Gui.Views
 {
     /// <summary>
-    /// Interaction logic for HelpView.xaml.
-    /// This view contains the static documentation and user guides divided into tabs
-    /// for each application module (Activation, Extraction, and Comparison),
-    /// including formatting rules, templates, and troubleshooting instructions.
+    /// Logique d'interaction pour HelpView.xaml.
+    /// Contient la documentation métier et technique structurée en 4 onglets :
+    /// 0 = Activation (4 catégories C01/C05, Banque vs Broker, Pré-analyse SQL &amp; Filtres),
+    /// 1 = Extraction SQL (DataGrid 9 colonnes, 4 états LISA/ELIA &amp; Passerelle anti-doublon),
+    /// 2 = Comparaison (SOURCE vs TARGET &amp; Différences ignorées),
+    /// 3 = Flux Broker en 2 passes (Pause avant D0, Garde-fou SCNTT0 &amp; Persistance D000/Q000).
     /// </summary>
     public partial class HelpView : UserControl
     {
@@ -16,10 +18,8 @@ namespace AutoActivator.Gui.Views
         }
 
         /// <summary>
-        /// Allows navigating directly to a specific tab from another module.
-        /// 0 = Activation, 1 = Extraction, 2 = Comparison
+        /// Ouvre directement l'onglet thématique correspondant au module appelant (0..3).
         /// </summary>
-        /// <param name="index">The index of the tab to select.</param>
         public void SelectTab(int index)
         {
             if (HelpTabControl != null && index >= 0 && index < HelpTabControl.Items.Count)

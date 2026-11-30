@@ -16,6 +16,19 @@ namespace AutoActivator.Services
 {
     public sealed partial class ActivationDataService
     {
+        private sealed class NoOpPausedBrokerJobRunner : IBranch23JobRunner
+        {
+            public Task<Branch23JobOutcome> RunAsync(
+                string jobName,
+                string subJobName,
+                IReadOnlyDictionary<string, string> variables,
+                CancellationToken token)
+            {
+                throw new InvalidOperationException(
+                    $"Sécurité routage Broker : aucun JCL ('{jobName}') ne doit être soumis lors d'une pause pré-D0 sans facturation.");
+            }
+        }
+
         private async Task<string?> ResolveBranch23LisaInternalIdAsync(
             ContractActivationTrace? trace,
             string jclContract,
@@ -133,6 +146,10 @@ namespace AutoActivator.Services
             string? external = !IsMissingValue(trace?.ResolvedContract)
                 ? trace!.ResolvedContract.Trim() : null;
             decimal? selectedSequence = null;
+            decimal? resolvedUconId = !IsMissingValue(trace?.EliaUconId) &&
+                                      decimal.TryParse(trace!.EliaUconId, NumberStyles.Integer, CultureInfo.InvariantCulture, out decimal parsedUcon)
+                ? parsedUcon
+                : null;
             string stage = "initialization";
 
             try
@@ -148,9 +165,10 @@ namespace AutoActivator.Services
                         database, environment, numericDemand, jclContract, token)
                         .ConfigureAwait(false);
                     selectedSequence = attachment.Sequence;
+                    resolvedUconId = attachment.EliaContractId;
                     string attachmentDiagnostic =
                         "TB5HELT: ELIA=" + attachment.EliaContractId.ToString(CultureInfo.InvariantCulture) +
-                        "; contract/reference/new sequence=" +
+                        "; target sequence=" +
                         attachment.Sequence.ToString(CultureInfo.InvariantCulture);
                     Debug.WriteLine("[BR23 FUND CONTEXT] " + attachmentDiagnostic);
 
@@ -210,8 +228,8 @@ namespace AutoActivator.Services
                         string qualifiedLife = "[" + life.Replace("]", "]]") + "]";
                         stage = "Resolve exact external ELIA contract";
                         string query = $@"
-SELECT DISTINCT LTRIM(RTRIM(u.IT5UCONLREFEXN)) AS ContractNumber
-FROM {qualifiedLife}.[FJ1].[TB5UCON] AS u
+SELECT DISTINCT LTRIM(RTRIM(u.IT5UCONLREFEXN)) AS ContractNumber, u.IT5UCONAIDN AS EliaContractId
+FROM {qualifiedLife}.[FJ1].[TB5UCON] AS u WITH (NOLOCK)
 CROSS APPLY
 (
     SELECT REPLACE(REPLACE(LTRIM(RTRIM(u.IT5UCONLREFEXN)), '-', ''), ' ', '') AS Compact
@@ -224,8 +242,15 @@ WHERE LEN(normalized.Compact) = 12
                         if (matches.Rows.Count > 1)
                             throw new InvalidOperationException(
                                 "Multiple external ELIA contracts match the technical number; provide the full contract.");
-                        external = matches.Rows.Count == 1
-                            ? GetString(matches.Rows[0], "ContractNumber") : null;
+                        if (matches.Rows.Count == 1)
+                        {
+                            external = GetString(matches.Rows[0], "ContractNumber");
+                            if (!resolvedUconId.HasValue &&
+                                decimal.TryParse(GetString(matches.Rows[0], "EliaContractId"), NumberStyles.Integer, CultureInfo.InvariantCulture, out decimal uconVal))
+                            {
+                                resolvedUconId = uconVal;
+                            }
+                        }
                     }
                 }
 
@@ -252,6 +277,31 @@ WHERE LEN(normalized.Compact) = 12
                         premiumFunds, selectedSequence);
                     if (premiumAutomatic.Count > 0)
                         return (premiumAutomatic, "ELIA TB5UPRF by contract " + external);
+                }
+
+                // Dynamic inspection of FJ1.TB5UFML when TB5UGFF/TB5UPRF had 0 active rows
+                if (resolvedUconId.HasValue && SqlQueries.ContainsQuery("FJ1.TB5UFML", environment))
+                {
+                    stage = "FJ1.TB5UFML";
+                    using DataTable fmlTable = await database.GetDataAsync(
+                        SqlQueries.GetQuery(stage, environment),
+                        new Dictionary<string, object> { ["@EliaId"] = resolvedUconId.Value },
+                        token).ConfigureAwait(false);
+
+                    int? targetAve = selectedSequence.HasValue && selectedSequence.Value <= int.MaxValue
+                        ? (int)selectedSequence.Value
+                        : null;
+                    IReadOnlyList<EliaFundFeature> fmlFeatures =
+                        PreActivationRoutingService.ExtractActiveFormulaFundFeatures(fmlTable, targetAve);
+                    var fmlCodes = fmlFeatures
+                        .Select(f => f.NormalizedFundCode)
+                        .Where(c => !string.IsNullOrWhiteSpace(c))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                    if (fmlCodes.Count > 0)
+                    {
+                        return (fmlCodes, $"ELIA TB5UFML by UCON {resolvedUconId.Value}");
+                    }
                 }
             }
             catch (OperationCanceledException) { throw; }
@@ -309,44 +359,74 @@ SELECT DISTINCT
     h.IT5HELTNSEQAVEREF AS ReferenceAddendumSequence,
     h.IT5HELTNSEQAVENOU AS NewAddendumSequence,
     u.IT5UCONLREFEXN AS ContractNumber
-FROM {qualifiedLife}.[FJ1].[TB5HELT] AS h
-LEFT JOIN {qualifiedLife}.[FJ1].[TB5UCON] AS u
+FROM {qualifiedLife}.[FJ1].[TB5HDMD] AS d WITH (NOLOCK)
+INNER JOIN {qualifiedLife}.[FJ1].[TB5HELT] AS h WITH (NOLOCK)
+    ON (
+           h.IT5HDMDAIDN = d.IT5HDMDAIDN
+        OR (d.IT5HDMDAIDNDMDREF IS NOT NULL AND d.IT5HDMDAIDNDMDREF > 0 AND h.IT5HDMDAIDN = d.IT5HDMDAIDNDMDREF)
+        OR (d.IT5HDMDAIDNDMDLIE IS NOT NULL AND d.IT5HDMDAIDNDMDLIE > 0 AND h.IT5HDMDAIDN = d.IT5HDMDAIDNDMDLIE)
+       )
+LEFT JOIN {qualifiedLife}.[FJ1].[TB5UCON] AS u WITH (NOLOCK)
     ON u.IT5UCONAIDN = h.IT5UCONAIDN
-WHERE h.IT5HDMDAIDN = @DemandId;";
+WHERE d.IT5HDMDAIDN = @DemandId;";
             using DataTable context = await database.GetDataAsync(
                 query,
                 new Dictionary<string, object> { ["@DemandId"] = demandId },
                 token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
-            if (context.Rows.Count != 1)
+            if (context.Rows.Count == 0)
                 throw new InvalidOperationException(
-                    "BR23_ATTACHMENT_AMBIGUOUS: expected exactly one distinct " +
-                    "contract attachment for this demand; found " + context.Rows.Count +
-                    ". No historical addendum was selected.");
+                    "BR23_ATTACHMENT_NOT_FOUND: no contract attachment found in TB5HELT for this demand.");
 
-            DataRow row = context.Rows[0];
-            string? linkedContract = GetString(row, "ContractNumber");
             string target = FormatContractStatic(targetContract);
-            if (target.Length != 9 || target.Any(c => c < '0' || c > '9') ||
-                (!IsMissingValue(linkedContract) &&
-                 !string.Equals(FormatContractStatic(linkedContract), target, StringComparison.Ordinal)))
+            if (target.Length != 9 || target.Any(c => c < '0' || c > '9'))
+                throw new InvalidOperationException(
+                    "BR23_ATTACHMENT_CONTRACT_MISMATCH: invalid 9-digit target contract.");
+
+            List<DataRow> matchingRows = context.AsEnumerable()
+                .Where(r =>
+                {
+                    string? linked = GetString(r, "ContractNumber");
+                    return IsMissingValue(linked) ||
+                           string.Equals(FormatContractStatic(linked), target, StringComparison.Ordinal);
+                })
+                .ToList();
+
+            if (matchingRows.Count == 0)
                 throw new InvalidOperationException(
                     "BR23_ATTACHMENT_CONTRACT_MISMATCH: the demand attachment does not confirm the activation target.");
 
+            DataRow row = matchingRows
+                .OrderByDescending(r => TryReadAttachmentInteger(r, "NewAddendumSequence"))
+                .ThenByDescending(r => TryReadAttachmentInteger(r, "ReferenceAddendumSequence"))
+                .First();
+
             decimal id = ReadBranch23AttachmentInteger(row, "EliaContractId");
-            decimal contractSequence = ReadBranch23AttachmentInteger(row, "ContractSequence");
-            decimal referenceSequence = ReadBranch23AttachmentInteger(row, "ReferenceAddendumSequence");
-            decimal newSequence = ReadBranch23AttachmentInteger(row, "NewAddendumSequence");
+            decimal contractSequence = TryReadAttachmentInteger(row, "ContractSequence");
+            decimal referenceSequence = TryReadAttachmentInteger(row, "ReferenceAddendumSequence");
+            decimal newSequence = TryReadAttachmentInteger(row, "NewAddendumSequence");
             if (id <= 0)
                 throw new InvalidOperationException("Invalid ELIA attachment contract identifier.");
-            if (contractSequence != referenceSequence || contractSequence != newSequence)
-                throw new InvalidOperationException(
-                    "BR23_ATTACHMENT_SEQUENCE_AMBIGUOUS: contract=" + contractSequence +
-                    ", reference=" + referenceSequence + ", new=" + newSequence +
-                    ". A process-specific mapping is required; no maximum sequence was selected.");
+
+            // Sur C05 / avenant, NewAddendumSequence (IT5HELTNSEQAVENOU) porte la séquence cible de l'avenant
+            decimal effectiveSequence = newSequence > 0
+                ? newSequence
+                : referenceSequence > 0
+                    ? referenceSequence
+                    : contractSequence;
 
             Debug.WriteLine("[BR23 ATTACHMENT] " + FormatDataRow(row));
-            return (id, contractSequence);
+            return (id, effectiveSequence);
+        }
+
+        private static decimal TryReadAttachmentInteger(DataRow row, string column)
+        {
+            string? text = GetString(row, column);
+            return decimal.TryParse(text, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal value) &&
+                   value >= 0 &&
+                   decimal.Truncate(value) == value
+                ? value
+                : 0m;
         }
 
         private static decimal ReadBranch23AttachmentInteger(DataRow row, string column)
@@ -401,9 +481,13 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
                 group.Add(row);
             }
             decimal selected;
-            if (requestedSequence.HasValue && sequences.ContainsKey(requestedSequence.Value))
+            if (requestedSequence.HasValue && requestedSequence.Value > 0 && sequences.ContainsKey(requestedSequence.Value))
             {
                 selected = requestedSequence.Value;
+            }
+            else if (requestedSequence.HasValue && requestedSequence.Value > 0 && sequences.Keys.Any(k => k <= requestedSequence.Value))
+            {
+                selected = sequences.Keys.Where(k => k <= requestedSequence.Value).Max();
             }
             else
             {
@@ -541,23 +625,35 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
             if (!string.IsNullOrWhiteSpace(routing.PremiumGroupType))
                 trace.PremiumGroupType = routing.PremiumGroupType.Trim();
 
-            trace.FundFeatureCount = routing.FundFeatureCount;
+            trace.FundFeatureCount = routing.ActiveFundFeatureCount;
+            trace.HistoricalFundFeatureCount = routing.HistoricalFundFeatureCount;
+            trace.FormulaFeatureCount = routing.FormulaFeatureCount;
+            trace.ProductCategory = routing.ProductCategory;
+            trace.DistributionChannel = routing.DistributionChannel;
+            trace.PlannedJclSummary = routing.PlannedJclSummary;
             trace.BranchClassification = routing.BranchClassification;
             trace.BranchDetectionSource = routing.BranchDetectionSource;
             trace.BranchDetectionReason = routing.BranchDetectionReason;
             trace.RoutingStatus = routing.RoutingStatus;
+
+            if (routing.DistinctFundCodes != null && routing.DistinctFundCodes.Count > 0 && trace.Branch23Funds.Count == 0)
+            {
+                trace.Branch23Funds = routing.DistinctFundCodes.ToList();
+                trace.Branch23FundsSource = "ELIA TB5UGFF/TB5UPRF";
+            }
 
             if (!string.IsNullOrWhiteSpace(routing.RoutingDiagnostic))
             {
                 trace.RoutingDiagnostic = routing.RoutingDiagnostic;
             }
 
-            if (routing.IsBranch23)
+            if (routing.ProductCategory.RequiresFundsAndVniJobs())
             {
                 trace.IsBranch23 = true;
                 trace.Branch23Source = $"{routing.BranchDetectionSource}: {routing.BranchDetectionReason}";
             }
-            else if (routing.BranchClassification == ContractBranchClassification.Standard)
+            else if (routing.BranchClassification == ContractBranchClassification.Standard ||
+                     routing.ProductCategory == ContractProductCategory.C05_WithoutFunds)
             {
                 trace.IsBranch23 = false;
                 trace.Branch23Source = $"{routing.BranchDetectionSource}: {routing.BranchDetectionReason}";
@@ -588,41 +684,85 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
             bool branch23ActivationOnly = false,
             bool manualPaymentOverride = false,
             string? amountOverride = null,
-            PreActivationRoutingInfo? preResolvedRouting = null)
+            PreActivationRoutingInfo? preResolvedRouting = null,
+            ActivationExecutionPhase executionPhase = ActivationExecutionPhase.StandardOrMixedPass)
         {
             ArgumentNullException.ThrowIfNull(trace);
             token.ThrowIfCancellationRequested();
 
-            bool bypassBilling =
+            string effectiveProcess = !string.IsNullOrWhiteSpace(channel)
+                ? channel.Trim().ToUpperInvariant()
+                : (!string.IsNullOrWhiteSpace(trace.ProcessCode)
+                    ? trace.ProcessCode.Trim().ToUpperInvariant()
+                    : (string.IsNullOrWhiteSpace(trace.Channel) ? "C01" : trace.Channel.Trim().ToUpperInvariant()));
+
+            bool isC05 = ContractProfileClassifier.IsC05Process(effectiveProcess);
+
+            Branch23PaymentParameters directPayment = !string.IsNullOrWhiteSpace(bucp) && !string.IsNullOrWhiteSpace(cmdpmt)
+                ? Branch23PaymentParameters.ResolveFromPaymentPair(bucp, cmdpmt, trace.EliaChannelCode, manualPaymentOverride)
+                : Branch23PaymentParameters.ResolveFromChannelCode(trace.EliaChannelCode);
+
+            DistributionChannel distributionChannel = directPayment.Channel switch
+            {
+                Branch23PaymentChannel.Bank => DistributionChannel.Bank,
+                Branch23PaymentChannel.BrokerNewGeneration => DistributionChannel.Broker,
+                _ => ContractProfileClassifier.ResolveDistributionChannel(
+                    trace.PaymentChannel,
+                    trace.BusinessChannel,
+                    trace.EliaChannelCode,
+                    bucp,
+                    cmdpmt)
+            };
+
+            ContractProductCategory productCategory =
+                executionPhase == ActivationExecutionPhase.BrokerResumeFromD0 &&
+                trace.ProductCategory != ContractProductCategory.Unknown
+                    ? trace.ProductCategory
+                    : ContractProfileClassifier.ResolveCategory(
+                        effectiveProcess,
+                        trace.ProductCode,
+                        trace.FundFeatureCount,
+                        trace.Branch23Funds,
+                        forceWithFunds: !isC05 && isBranch23);
+
+            isBranch23 = productCategory.RequiresFundsAndVniJobs();
+
+            JclRoutingDecision routingDecision = JclRoutingPolicyService.Default.Resolve(
+                productCategory: productCategory,
+                distributionChannel: distributionChannel,
+                executionPhase: executionPhase,
+                processCode: effectiveProcess,
+                productCode: trace.ProductCode,
+                activeFundFeatureCount: trace.FundFeatureCount,
+                resolvedFunds: trace.Branch23Funds,
+                requestedSelection: jobSelection,
+                skipPrime: skipPrime,
+                branch23ActivationOnly: branch23ActivationOnly,
+                forceWithFunds: !isC05 && isBranch23);
+
+            ActivationJobSelection effectiveSelection = routingDecision.EffectiveSelection;
+
+            bool allowZeroPremium =
+                isC05 ||
                 skipPrime ||
-                string.Equals(channel, "C05", StringComparison.OrdinalIgnoreCase);
+                executionPhase == ActivationExecutionPhase.BrokerResumeFromD0 ||
+                !effectiveSelection.HasAnyBillingJob;
 
-            ActivationJobSelection effectiveSelection = (jobSelection ??
-                ((!isBranch23 || branch23ActivationOnly)
-                    ? ActivationJobSelection.PremeliaOnly()
-                    : ActivationJobSelection.FullChain())).Clone();
-
-            if (!isBranch23 || branch23ActivationOnly)
-            {
-                effectiveSelection.RunLvdqFg03 = false;
-                effectiveSelection.RunBranch23SqlVni = false;
-                effectiveSelection.RunLvdqFg01 = false;
-                effectiveSelection.RunLvd1Pe01 = false;
-            }
-
-            if (bypassBilling)
-            {
-                effectiveSelection.RunAddPrct = false;
-                effectiveSelection.UseSqlPrctInsert = false;
-                effectiveSelection.RunLvpp06u = false;
-                effectiveSelection.RunLvpg22u = false;
-            }
-
+            trace.ProductCategory = routingDecision.ProductCategory;
+            trace.DistributionChannel = distributionChannel;
+            trace.ExecutionPhase = routingDecision.ExecutionPhase;
+            trace.PlannedJclSummary = routingDecision.PlannedSequenceSummary;
+            trace.NextPlannedJcl = routingDecision.NextPlannedJcl;
+            trace.DeferredBrokerPostWebSteps = routingDecision.DeferredBrokerPostWebSteps;
             trace.IsBranch23 = isBranch23;
             trace.SkipPrime = skipPrime;
-            trace.Channel = string.IsNullOrWhiteSpace(channel)
-                ? (string.IsNullOrWhiteSpace(trace.Channel) ? "C01" : trace.Channel)
-                : channel;
+            trace.ProcessCode = effectiveProcess;
+            trace.Channel = effectiveProcess;
+            trace.LifecycleState = routingDecision.PauseBeforeD0ForBrokerWeb
+                ? ContractExecutionLifecycleState.RunningPreD0
+                : (routingDecision.ExecutionPhase == ActivationExecutionPhase.BrokerResumeFromD0
+                    ? ContractExecutionLifecycleState.RunningImsActivation
+                    : ContractExecutionLifecycleState.RunningPreD0);
 
             if (isBranch23)
             {
@@ -630,19 +770,24 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
                     ? (string.IsNullOrWhiteSpace(trace.Branch23FundsSource) || trace.Branch23FundsSource == "N/A"
                         ? "ELIA TB5UGFF/TB5UPRF + LISA LV000FD0.LV.FMVDT0"
                         : trace.Branch23FundsSource)
-                    : "Not used (PREMELIA only)";
+                    : (routingDecision.PauseBeforeD0ForBrokerWeb
+                        ? "Différé après activation Web Broker (Passe 2)"
+                        : "Not used (PREMELIA / D0-D2 only)");
                 trace.Branch23MovementState =
-                    $"Branch23 Workflow ({effectiveSelection.FormatSummary(includeBranch23: true)})";
+                    $"{routingDecision.ProductCategory.ToDisplayBadge(effectiveProcess)} ({routingDecision.PlannedSequenceSummary})";
             }
             else
             {
-                trace.Branch23FundsSource = "Not applicable (Branche 21)";
+                trace.Branch23FundsSource = isC05
+                    ? "Not applicable (C05 Sans Fonds)"
+                    : "Not applicable (Branche 21)";
                 trace.Branch23MovementState = "N/A";
             }
 
             onProgress?.Invoke(
-                $"ExecutionMode=UnifiedWorkflow ({(isBranch23 ? "Branche 23" : "Branche 21")} | CLASS={Settings.ActivationAutomation.DefaultJclJobClass} | " +
-                $"Steps={effectiveSelection.FormatSummary(includeBranch23: isBranch23)}).");
+                $"ExecutionMode=UnifiedWorkflow ({trace.CategoryDisplay} | Canal={distributionChannel.ToChannelBadge()} | " +
+                $"Phase={routingDecision.ExecutionPhase} | CLASS={Settings.ActivationAutomation.DefaultJclJobClass} | " +
+                $"Routing={routingDecision.DiagnosticSummary}).");
 
             var verifier = new Branch23ActivationVerifier(
                 new Branch23SqlReader(normalizedEnvironment));
@@ -666,16 +811,12 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
                 TryParsePositiveAmount(amountOverride ?? string.Empty, out decimal preResolvedAmount) ||
                 TryParsePositiveAmount(trace.RawPremium, out preResolvedAmount);
 
-            Branch23PaymentParameters directPayment = !string.IsNullOrWhiteSpace(bucp) && !string.IsNullOrWhiteSpace(cmdpmt)
-                ? Branch23PaymentParameters.ResolveFromPaymentPair(bucp, cmdpmt, trace.EliaChannelCode, manualPaymentOverride)
-                : Branch23PaymentParameters.ResolveFromChannelCode(trace.EliaChannelCode);
-
             Branch23ActivationPlan plan;
 
             bool canBuildDirectlyWithoutExtraSql =
                 ContractNumberHelper.TryDeriveNoCnt(lookupContract, out _, out _) &&
                 hasResolvedRunDate &&
-                (hasResolvedAmount || !effectiveSelection.HasAnyBillingJob) &&
+                (hasResolvedAmount || allowZeroPremium) &&
                 (directPayment.IsResolved || !effectiveSelection.RunAddPrct);
 
             if (canBuildDirectlyWithoutExtraSql)
@@ -687,21 +828,30 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
                     ? directPayment
                     : new Branch23PaymentParameters
                     {
-                        Channel = Branch23PaymentChannel.Bank,
+                        Channel = distributionChannel == DistributionChannel.Broker
+                            ? Branch23PaymentChannel.BrokerNewGeneration
+                            : Branch23PaymentChannel.Bank,
                         ChannelCode = trace.EliaChannelCode ?? string.Empty,
-                        Bucp = string.IsNullOrWhiteSpace(bucp) ? "00382" : bucp.PadLeft(5, '0'),
-                        Cmdpmt = string.IsNullOrWhiteSpace(cmdpmt) ? "8" : cmdpmt.Trim().ToUpperInvariant(),
+                        Bucp = string.IsNullOrWhiteSpace(bucp)
+                            ? (distributionChannel == DistributionChannel.Broker ? "80819" : "00382")
+                            : bucp.PadLeft(5, '0'),
+                        Cmdpmt = string.IsNullOrWhiteSpace(cmdpmt)
+                            ? (distributionChannel == DistributionChannel.Broker ? "H" : "8")
+                            : cmdpmt.Trim().ToUpperInvariant(),
                         RoutingRule = "BYPASS_BILLING_FALLBACK",
-                        Source = "SkipPrime/C05"
+                        Source = "SkipPrime/C05/BrokerResume"
                     };
 
                 plan = new Branch23ActivationPlan
                 {
                     IsBranch23 = isBranch23,
+                    ProductCategory = routingDecision.ProductCategory,
+                    DistributionChannel = distributionChannel,
+                    ExecutionPhase = routingDecision.ExecutionPhase,
                     DemandId = IsMissingValue(trace.DemandId) ? "-" : trace.DemandId,
                     EliaId = IsMissingValue(trace.EliaUconId) ? "-" : trace.EliaUconId,
                     ProductCode = trace.ProductCode ?? string.Empty,
-                    ProcessCode = trace.Channel ?? string.Empty,
+                    ProcessCode = effectiveProcess,
                     ChannelCode = trace.EliaChannelCode ?? string.Empty,
                     ApplicationChannel = trace.ApplicationChannelCode ?? string.Empty,
                     StartEnd = startEnd,
@@ -730,7 +880,10 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
                         },
                         TotalRows = hasResolvedAmount ? 1 : 0,
                         Amount = formattedAmount,
-                        Reason = bypassBilling ? "Billing bypassed (Skip Prime / C05)" : "Pre-resolved SQL plan"
+                        Reason = allowZeroPremium && !hasResolvedAmount
+                            ? $"Zero/absent premium allowed ({effectiveProcess} / {routingDecision.ExecutionPhase})"
+                            : "Pre-resolved SQL plan",
+                        AllowZeroPremium = allowZeroPremium
                     },
                     Payment = effectivePayment,
                     Diagnostic = trace.RoutingDiagnostic ?? string.Empty
@@ -752,19 +905,71 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
                             lookupContract,
                             bucp,
                             cmdpmt,
-                            manualPaymentOverride || bypassBilling,
+                            manualPaymentOverride || allowZeroPremium,
                             parsedOverrideDate,
                             parsedOverrideAmount,
-                            token)
+                            token,
+                            allowZeroPremium: allowZeroPremium)
                         .ConfigureAwait(false);
+
+                    if (!string.IsNullOrWhiteSpace(sqlBuilt.ProcessCode) &&
+                        PreActivationRoutingService.IsSupportedActivationProcess(sqlBuilt.ProcessCode))
+                    {
+                        effectiveProcess = sqlBuilt.ProcessCode.Trim().ToUpperInvariant();
+                        isC05 = ContractProfileClassifier.IsC05Process(effectiveProcess);
+                        trace.ProcessCode = effectiveProcess;
+                        trace.Channel = effectiveProcess;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(sqlBuilt.ChannelCode) && IsMissingValue(trace.EliaChannelCode))
+                    {
+                        trace.EliaChannelCode = sqlBuilt.ChannelCode;
+                    }
+
+                    distributionChannel = sqlBuilt.Payment.Channel == Branch23PaymentChannel.BrokerNewGeneration
+                        ? DistributionChannel.Broker
+                        : DistributionChannel.Bank;
+
+                    productCategory = ContractProfileClassifier.ResolveCategory(
+                        effectiveProcess,
+                        !string.IsNullOrWhiteSpace(sqlBuilt.ProductCode) ? sqlBuilt.ProductCode : trace.ProductCode,
+                        trace.FundFeatureCount,
+                        trace.Branch23Funds,
+                        forceWithFunds: !isC05 && isBranch23);
+
+                    isBranch23 = productCategory.RequiresFundsAndVniJobs();
+
+                    routingDecision = JclRoutingPolicyService.Default.Resolve(
+                        productCategory: productCategory,
+                        distributionChannel: distributionChannel,
+                        executionPhase: executionPhase,
+                        processCode: effectiveProcess,
+                        productCode: sqlBuilt.ProductCode,
+                        activeFundFeatureCount: trace.FundFeatureCount,
+                        resolvedFunds: trace.Branch23Funds,
+                        requestedSelection: jobSelection,
+                        skipPrime: skipPrime,
+                        branch23ActivationOnly: branch23ActivationOnly,
+                        forceWithFunds: !isC05 && isBranch23);
+
+                    effectiveSelection = routingDecision.EffectiveSelection;
+                    trace.ProductCategory = routingDecision.ProductCategory;
+                    trace.DistributionChannel = distributionChannel;
+                    trace.PlannedJclSummary = routingDecision.PlannedSequenceSummary;
+                    trace.NextPlannedJcl = routingDecision.NextPlannedJcl;
+                    trace.DeferredBrokerPostWebSteps = routingDecision.DeferredBrokerPostWebSteps;
+                    trace.IsBranch23 = isBranch23;
 
                     plan = new Branch23ActivationPlan
                     {
                         IsBranch23 = isBranch23,
+                        ProductCategory = routingDecision.ProductCategory,
+                        DistributionChannel = distributionChannel,
+                        ExecutionPhase = routingDecision.ExecutionPhase,
                         DemandId = sqlBuilt.DemandId,
                         EliaId = sqlBuilt.EliaId,
                         ProductCode = sqlBuilt.ProductCode,
-                        ProcessCode = sqlBuilt.ProcessCode,
+                        ProcessCode = effectiveProcess,
                         ChannelCode = sqlBuilt.ChannelCode,
                         ApplicationChannel = sqlBuilt.ApplicationChannel,
                         StartEnd = sqlBuilt.StartEnd,
@@ -779,6 +984,7 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
                     PublishUnifiedActivationReport(trace, new Branch23ActivationReport
                     {
                         IsBranch23 = isBranch23,
+                        ProductCategoryLabel = trace.CategoryDisplay,
                         DemandId = trace.DemandId ?? "-",
                         ContractNumber372 = lookupContract,
                         Channel = directPayment.BusinessChannelName,
@@ -815,6 +1021,7 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
             trace.Cus = cus ?? string.Empty;
             trace.Bucp = plan.Payment.Bucp;
             trace.Cmdpmt = plan.Payment.Cmdpmt;
+            trace.BusinessChannel = plan.Payment.BusinessChannelName;
             trace.JclContract = plan.StartEnd.Start;
             trace.FormattedAmount = plan.Premium.Amount.PadLeft(10, '0');
             trace.Username = username ?? string.Empty;
@@ -825,9 +1032,10 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
             }
             trace.Branch23ConsolidationDate = Branch23ParameterBuilder.GetConsolidationDate(plan.RunDate.RunDate);
 
-            // Pré-résolution des fonds uniquement pour Branche 23 et au plus une seule fois avant LVDQFG03
+            // Pré-résolution des fonds pour tout profil Avec Fonds (C01_Branch23 et C05_WithFunds),
+            // y compris lors de la Passe 1 Broker afin d'enregistrer les codes fonds dans la file Broker.
             bool preActivationFundsProbed = trace.Branch23Funds.Count > 0;
-            if (isBranch23 && effectiveSelection.HasAnyBranch23Step && !preActivationFundsProbed)
+            if (isBranch23 && (effectiveSelection.HasAnyBranch23Step || routingDecision.PauseBeforeD0ForBrokerWeb) && !preActivationFundsProbed)
             {
                 preActivationFundsProbed = true;
                 try
@@ -840,38 +1048,91 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
                         trace.Branch23Funds = initialFunds.Funds.ToList();
                         trace.Branch23FundsSource = initialFunds.Source;
                         onProgress?.Invoke(
-                            $"[BR23 FONDS] Fonds détectés pour le contrat {plan.StartEnd.FullContractNumber} : " +
+                            $"[FONDS ACTIFS] Supports détectés pour le contrat {plan.StartEnd.FullContractNumber} : " +
                             $"{string.Join(", ", initialFunds.Funds)} ({initialFunds.Source}).");
                     }
                 }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex)
                 {
-                    Debug.WriteLine($"[BR23 INITIAL FUND LOOKUP] {ex.Message}");
+                    Debug.WriteLine($"[INITIAL FUND LOOKUP] {ex.Message}");
                 }
             }
 
+            if (!ContractNumberHelper.TryDeriveNoCnt(plan.StartEnd.Start, allowTechnicalShortContract: true, out long verifiedNoCnt, out _) ||
+                verifiedNoCnt <= 0)
+            {
+                throw new InvalidOperationException(
+                    $"Sécurité minimale : impossible d'identifier un NO_CNT LISA valide pour '{lookupContract}' (Start='{plan.StartEnd.Start}').");
+            }
+
+            // Cas Broker C05 en Passe 1 (0 JCL pré-D0) : aucun besoin d'ouvrir une session ESCWA Mainframe
+            if (routingDecision.PauseBeforeD0ForBrokerWeb && !effectiveSelection.HasAnyStep)
+            {
+                var pausedWorkflow = new Branch23ActivationWorkflow(
+                    verifier,
+                    new NoOpPausedBrokerJobRunner());
+
+                Branch23ActivationReport pausedReport = await pausedWorkflow.RunAsync(
+                        plan,
+                        baseVariables,
+                        onProgress,
+                        token,
+                        effectiveSelection,
+                        prepareFundsAndVniAsync: (Func<DateTime, DateTime, bool, CancellationToken, Task<(IReadOnlyList<string> Funds, string Source, IReadOnlyList<string> NavSummary)>>?)null,
+                        allowReplayWhenAlreadyActive: false,
+                        pauseBeforeD0ForBrokerWeb: true,
+                        requireImmediateScnttGuardAfterD2: true)
+                    .ConfigureAwait(false);
+
+                PublishUnifiedActivationReport(
+                    trace,
+                    pausedReport,
+                    plan.StartEnd.FullContractNumber,
+                    plan.StartEnd.Start,
+                    onProgress,
+                    token);
+
+                if (trace.IsPausedForBrokerWeb)
+                {
+                    bool requestedPe01 = jobSelection?.RunLvd1Pe01 == true;
+                    PendingBrokerActivationItem queued = await _brokerQueueService
+                        .UpsertFromTraceAsync(trace, requestedPe01, token)
+                        .ConfigureAwait(false);
+                    onProgress?.Invoke(
+                        $"[FILE BROKER {queued.Environment}] Contrat {DisplayValue(queued.ContractFormatted372)} " +
+                        $"({queued.CategoryDisplay}) ajouté dans la file d'attente Web Broker.");
+                }
+                return;
+            }
+
             var orchestrator = new ActivationOrchestrator(Settings.JclNetworkFolder);
+            bool preserveExistingSteps =
+                routingDecision.ExecutionPhase == ActivationExecutionPhase.BrokerResumeFromD0 &&
+                trace.Steps.Count > 0;
+
             await orchestrator.PrepareUnifiedActivationSessionAsync(
                     username ?? string.Empty,
                     password ?? string.Empty,
                     shortEnvironment,
                     skipLogon,
-                    isBranch23,
+                    isBranch23 && effectiveSelection.HasAnyBranch23Step,
                     onProgress,
                     trace,
-                    token)
+                    token,
+                    preserveExistingSteps: preserveExistingSteps)
                 .ConfigureAwait(false);
 
             trace.ServerNode = MicroFocusApiService.ActiveServer ?? trace.ServerNode;
 
-            Func<DateTime, DateTime, CancellationToken, Task<(IReadOnlyList<string> Funds, string Source, IReadOnlyList<string> NavSummary)>>? prepareFundsAndVniAsync = null;
+            Func<DateTime, DateTime, bool, CancellationToken, Task<(IReadOnlyList<string> Funds, string Source, IReadOnlyList<string> NavSummary)>>? prepareFundsAndVniAsync = null;
 
             if (isBranch23 && effectiveSelection.HasAnyBranch23Step)
             {
-                prepareFundsAndVniAsync = async (runDateArg, consolidationDateArg, ct) =>
+                prepareFundsAndVniAsync = async (runDateArg, consolidationDateArg, runSqlVni, ct) =>
                 {
                     ct.ThrowIfCancellationRequested();
+                    trace.LifecycleState = ContractExecutionLifecycleState.RunningFundsAndVni;
                     var fundService = new Branch23FundService(normalizedEnvironment);
                     var resolvedFunds = new List<string>();
                     string fundSourceDescription = trace.Branch23FundsSource ?? string.Empty;
@@ -906,14 +1167,23 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
                     var distinctFunds = resolvedFunds.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                     if (distinctFunds.Count == 0)
                     {
-                        onProgress?.Invoke("[BR23 VNI] Aucun code fonds détecté dans ELIA/LISA ; poursuite vers la consolidation.");
+                        onProgress?.Invoke("[FONDS / VNI BLOQUÉ] Aucun code fonds actif résolu dans ELIA ni dans LISA — blocage sécurité avant VNI / LVDQ.");
                         return (Array.Empty<string>(), fundSourceDescription, Array.Empty<string>());
+                    }
+
+                    trace.Branch23Funds = distinctFunds;
+                    trace.Branch23FundsSource = fundSourceDescription;
+                    trace.Branch23ConsolidationDate = consolidationDateArg.Date;
+
+                    if (!runSqlVni)
+                    {
+                        return (distinctFunds, fundSourceDescription, Array.Empty<string>());
                     }
 
                     DateTime runDate = runDateArg.Date;
                     DateTime consolidationDate = consolidationDateArg.Date;
                     onProgress?.Invoke(
-                        $"[BR23 VNI] Vérification/insertion des VNI dans {Settings.DbConfig.GetFundValuationDatabase(normalizedEnvironment)} " +
+                        $"[SQL VNI] Vérification/insertion des VNI dans {Settings.DbConfig.GetFundValuationDatabase(normalizedEnvironment)} " +
                         $"(LV.GFCRT0 / LV.GFEVT0) pour [{string.Join(", ", distinctFunds)}] " +
                         $"du {runDate:yyyy-MM-dd} au {consolidationDate.AddDays(2):yyyy-MM-dd}...");
 
@@ -931,20 +1201,10 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
                         })
                         .ToList();
 
-                    trace.Branch23Funds = distinctFunds;
-                    trace.Branch23FundsSource = fundSourceDescription;
-                    trace.Branch23ConsolidationDate = consolidationDate;
                     trace.Branch23NavSummary = navResults.Select(r => r.ToString()).ToList();
 
                     return (distinctFunds, fundSourceDescription, navSummaryList);
                 };
-            }
-
-            if (!ContractNumberHelper.TryDeriveNoCnt(plan.StartEnd.Start, allowTechnicalShortContract: true, out long verifiedNoCnt, out _) ||
-                verifiedNoCnt <= 0)
-            {
-                throw new InvalidOperationException(
-                    $"Sécurité minimale : impossible d'identifier un NO_CNT LISA valide pour '{lookupContract}' (Start='{plan.StartEnd.Start}').");
             }
 
             var workflow = new Branch23ActivationWorkflow(
@@ -952,7 +1212,13 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
                 orchestrator.CreateUnifiedJobRunner(trace, onProgress));
 
             bool allowReplayWhenAlreadyActive =
-                bypassBilling || (!effectiveSelection.RunAddPrct && !effectiveSelection.UseSqlPrctInsert);
+                skipPrime ||
+                (jobSelection != null &&
+                 !effectiveSelection.RunAddPrct &&
+                 !effectiveSelection.UseSqlPrctInsert &&
+                 routingDecision.ExecutionPhase != ActivationExecutionPhase.BrokerResumeFromD0 &&
+                 routingDecision.ExecutionPhase != ActivationExecutionPhase.StandardOrMixedPass) ||
+                (jobSelection != null && effectiveSelection.IsBranch23OnlySelection);
 
             Branch23ActivationReport report = await workflow.RunAsync(
                     plan,
@@ -961,7 +1227,9 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
                     token,
                     effectiveSelection,
                     prepareFundsAndVniAsync,
-                    allowReplayWhenAlreadyActive: allowReplayWhenAlreadyActive)
+                    allowReplayWhenAlreadyActive: allowReplayWhenAlreadyActive,
+                    pauseBeforeD0ForBrokerWeb: routingDecision.PauseBeforeD0ForBrokerWeb,
+                    requireImmediateScnttGuardAfterD2: routingDecision.RequireImmediateScnttGuardAfterD2)
                 .ConfigureAwait(false);
 
             PublishUnifiedActivationReport(
@@ -971,6 +1239,17 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
                 plan.StartEnd.Start,
                 onProgress,
                 token);
+
+            if (trace.IsPausedForBrokerWeb)
+            {
+                bool requestedPe01 = jobSelection?.RunLvd1Pe01 == true;
+                PendingBrokerActivationItem queued = await _brokerQueueService
+                    .UpsertFromTraceAsync(trace, requestedPe01, token)
+                    .ConfigureAwait(false);
+                onProgress?.Invoke(
+                    $"[FILE BROKER {queued.Environment}] Contrat {DisplayValue(queued.ContractFormatted372)} " +
+                    $"({queued.CategoryDisplay}) ajouté dans la file d'attente Web Broker.");
+            }
         }
 
         private static void PublishUnifiedActivationReport(
@@ -997,20 +1276,54 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
                 }
             }
 
+            JobStepExecutionInfo? lastExecutedStep = trace.Steps
+                .Where(s => !s.IsPending && !s.IsSkipped)
+                .OrderByDescending(s => s.StepOrder)
+                .FirstOrDefault();
+
+            if (lastExecutedStep != null)
+            {
+                trace.LastExecutedJcl = lastExecutedStep.SubJobName != "-" && !string.IsNullOrWhiteSpace(lastExecutedStep.SubJobName)
+                    ? $"{lastExecutedStep.JobName}->{lastExecutedStep.SubJobName}"
+                    : lastExecutedStep.JobName;
+            }
+
             trace.EndTime = DateTime.Now;
 
             onProgress?.Invoke(trace.Branch23ActivationReport);
             foreach (string warning in report.Warnings)
                 onProgress?.Invoke("AVERTISSEMENT: " + warning);
 
+            if (report.FinalDiagnostic == Branch23FinalDiagnostic.PAUSED_BEFORE_D0_FOR_BROKER)
+            {
+                trace.FinalStatus = "WAITING_BROKER_WEB";
+                trace.LifecycleState = ContractExecutionLifecycleState.WaitingBrokerManualWeb;
+                trace.IsPausedBeforeD0 = true;
+                trace.PausedAt = DateTime.Now;
+                if (string.IsNullOrWhiteSpace(trace.LastExecutedJcl) || trace.LastExecutedJcl == "-")
+                {
+                    trace.LastExecutedJcl = "SQL Pré-analyse (0 JCL)";
+                }
+                trace.NextPlannedJcl = "LI1J04D0";
+                trace.FailureStage = "NONE";
+                trace.FailureReason = string.Empty;
+                trace.RecommendedAction =
+                    "Activer manuellement le contrat sous statut « Actif » sur la page Web externe, puis relancer depuis la file Broker (D0 -> D2).";
+                return;
+            }
+
             if (report.FinalDiagnostic == Branch23FinalDiagnostic.ACTIVATED)
             {
+                trace.IsPausedBeforeD0 = false;
+                trace.NextPlannedJcl = "-";
+
                 if (report.ScnttFinalStatus == ContractActivationStatus.PENDING_ASYNC_LISA_CREATION)
                 {
                     if (IsMissingValue(trace.LisaInternalId))
                     {
                         trace.LisaInternalId = "PENDING_ASYNC_LISA_CREATION";
                     }
+                    trace.LifecycleState = ContractExecutionLifecycleState.PendingAsyncLisa;
                     trace.FinalStatus = "PENDING_ASYNC_LISA_CREATION";
                     return;
                 }
@@ -1023,12 +1336,16 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
                         trace.LisaContractNumber = fullContractNumber;
                     }
                 }
+                trace.LifecycleState = ContractExecutionLifecycleState.CompletedSuccess;
                 trace.FinalStatus = "SUCCESS";
                 return;
             }
 
             if (report.FinalDiagnostic == Branch23FinalDiagnostic.ALREADY_ACTIVE)
             {
+                trace.IsPausedBeforeD0 = false;
+                trace.NextPlannedJcl = "-";
+                trace.LifecycleState = ContractExecutionLifecycleState.AlreadyActive;
                 if (IsMissingValue(trace.LisaInternalId) && !string.IsNullOrWhiteSpace(lisaNoCnt))
                 {
                     trace.LisaInternalId = lisaNoCnt;
@@ -1045,12 +1362,28 @@ WHERE h.IT5HDMDAIDN = @DemandId;";
                 throw new InvalidOperationException("ALREADY_ACTIVE");
             }
 
+            if (report.FinalDiagnostic == Branch23FinalDiagnostic.MISSING_IN_SCNTT0_AFTER_D2)
+            {
+                trace.LifecycleState = ContractExecutionLifecycleState.MissingInScnttAfterD2;
+                trace.FinalStatus = "MISSING_IN_SCNTT0_AFTER_D2";
+                trace.IsPausedBeforeD0 = trace.IsBrokerChannel;
+                trace.NextPlannedJcl = "LI1J04D0";
+                trace.FailureStage = "MISSING_IN_SCNTT0_AFTER_D2";
+                trace.FailureReason = "Absent de SCNTT0 après D2 — vérifier l'activation Web";
+                trace.RootCauseAnalysis = report.ScnttFinalDetail;
+                trace.RecommendedAction =
+                    "Vérifier sur le portail Web externe que le contrat est bien passé au statut « Actif », puis relancer depuis la file d'attente Broker (D0 -> D2).";
+                throw new InvalidOperationException(trace.FailureReason);
+            }
+
             if (report.FinalDiagnostic == Branch23FinalDiagnostic.CANCELLED)
             {
+                trace.LifecycleState = ContractExecutionLifecycleState.Cancelled;
                 trace.FinalStatus = "CANCELLED";
                 throw new OperationCanceledException(report.FinalReason, token);
             }
 
+            trace.LifecycleState = ContractExecutionLifecycleState.Failed;
             trace.FinalStatus = "FAILED";
             trace.FailureStage = string.IsNullOrWhiteSpace(report.FailureCode)
                 ? "ACTIVATION_" + report.FinalDiagnostic

@@ -37,14 +37,16 @@ namespace AutoActivator.Sql
 
         private static void AddLisaPlanQueries(IDictionary<string, string> queries, string fj1)
         {
+            string lisaFj1 = GetLisaFj1Schema(fj1);
+
             queries["FJ1.TB5LPPL"] =
-                $"SELECT * FROM {fj1}.[TB5LPPL] WITH (NOLOCK) WHERE IT5LPPLNCON = @InternalId ORDER BY IT5LPPLNAVEREF, IT5LPPLLGAR, IT5LPPLNCON;";
+                $"SELECT * FROM {lisaFj1}.[TB5LPPL] WITH (NOLOCK) WHERE IT5LPPLNCON = @InternalId ORDER BY IT5LPPLNAVEREF, IT5LPPLLGAR, IT5LPPLNCON;";
 
             queries["FJ1.TB5LPPR"] =
-                $"SELECT * FROM {fj1}.[TB5LPPR] WITH (NOLOCK) WHERE IT5LPPRNCON = @InternalId ORDER BY IT5LPPRNIDNPLNPRI DESC;";
+                $"SELECT * FROM {lisaFj1}.[TB5LPPR] WITH (NOLOCK) WHERE IT5LPPRNCON = @InternalId ORDER BY IT5LPPRNIDNPLNPRI DESC;";
 
             queries["FJ1.TB5LGDR"] =
-                $"SELECT * FROM {fj1}.[TB5LGDR] WITH (NOLOCK) WHERE IT5LGDRNCON = @InternalId;";
+                $"SELECT * FROM {lisaFj1}.[TB5LGDR] WITH (NOLOCK) WHERE IT5LGDRNCON = @InternalId ORDER BY IT5LGDRDDEBVAL, IT5LGDRDFINVAL;";
         }
 
         private static void AddDemandExtractionQueries(IDictionary<string, string> queries, string fj1)
@@ -123,6 +125,8 @@ ORDER BY
 
         private static void AddFinancialQueries(IDictionary<string, string> queries, string fj1)
         {
+            string lisaFj1 = GetLisaFj1Schema(fj1);
+
             queries["LV.PRIST0"] =
                 "SELECT * FROM [LV].[PRIST0] WITH (NOLOCK) WHERE NO_CNT = @InternalId ORDER BY NO_AVT, D_ECH;";
 
@@ -145,7 +149,7 @@ ORDER BY
                 "SELECT * FROM [LV].[SELTT0] WITH (NOLOCK) WHERE NO_CNT = @InternalId;";
 
             queries["FJ1.TB5LPPF"] =
-                $"SELECT * FROM {fj1}.[TB5LPPF] WITH (NOLOCK) WHERE IT5LPPFNCON = @InternalId ORDER BY IT5LPPFCFDS;";
+                $"SELECT * FROM {lisaFj1}.[TB5LPPF] WITH (NOLOCK) WHERE IT5LPPFNCON = @InternalId ORDER BY IT5LPPFCFDS;";
 
             queries["FJ1.TB5UPRF"] =
                 $"SELECT * FROM {fj1}.[TB5UPRF] WITH (NOLOCK) WHERE IT5UCONAIDN = @EliaId;";
@@ -207,6 +211,29 @@ WHERE IT5UBENAIDN IN
 
             queries["LV.MWBGT0"] =
                 "SELECT * FROM [LV].[MWBGT0] WITH (NOLOCK) WHERE NO_CNT = @InternalId ORDER BY NO_PRJ, C_PROP;";
+        }
+
+        private static string GetLisaFj1Schema(string lifeFj1)
+        {
+            if (string.IsNullOrWhiteSpace(lifeFj1))
+            {
+                throw new ArgumentException(
+                    "Le nom qualifie du schema FJ1 ELIA est obligatoire.",
+                    nameof(lifeFj1));
+            }
+
+            const string lifePrefix = "[FJ5LIFE_";
+            const string lisaPrefix = "[FJ0AGDB_";
+
+            if (!lifeFj1.StartsWith(lifePrefix, StringComparison.OrdinalIgnoreCase) ||
+                !lifeFj1.EndsWith("].[FJ1]", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException(
+                    $"Schema FJ1 ELIA inattendu : '{lifeFj1}'. Format attendu : [FJ5LIFE_<ENV>].[FJ1].",
+                    nameof(lifeFj1));
+            }
+
+            return lisaPrefix + lifeFj1.Substring(lifePrefix.Length);
         }
 
         private static string BuildDemandIdsQuery(string fj1, string tableName)

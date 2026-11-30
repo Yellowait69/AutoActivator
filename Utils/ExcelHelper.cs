@@ -1,3 +1,5 @@
+using AutoActivator.Models;
+using ExcelDataReader;
 using System;
 using System.Collections.Generic;
 using System.Data;
@@ -6,7 +8,6 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using ExcelDataReader;
 
 namespace AutoActivator.Utils
 {
@@ -20,6 +21,7 @@ namespace AutoActivator.Utils
         public string RawInput { get; init; } = string.Empty;
         public string TestId { get; init; } = string.Empty;
         public bool? Branch23Override { get; init; }
+        public ContractProductCategory? CategoryOverride { get; init; }
         public string? Funds { get; init; }
         public IReadOnlyDictionary<string, string> Overrides { get; init; } =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -36,6 +38,8 @@ namespace AutoActivator.Utils
         /// Lit directement en streaming les lignes d'un fichier Excel (.xls, .xlsx) ou CSV/TXT
         /// sans générer aucun fichier CSV temporaire sur disque dans OutputDir.
         /// Préserve le numéro de ligne 1-based exact d'Excel et supporte l'annulation coopérative.
+        /// Reconnaît également d'éventuelles colonnes optionnelles de profil/catégorie (C01 B21/B23, C05 Sans/Avec Fonds)
+        /// sans casser aucun format Excel ou CSV existant.
         /// </summary>
         public static async Task<IReadOnlyList<BatchFileRow>> ReadBatchRowsAsync(
             string filePath,
@@ -77,6 +81,7 @@ namespace AutoActivator.Utils
             int identifierIndex = -1;
             int testIdIndex = -1;
             int branch23Index = -1;
+            int categoryIndex = -1;
             int fundsIndex = -1;
             var overrideIndexes = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
@@ -116,6 +121,7 @@ namespace AutoActivator.Utils
                             ref identifierIndex,
                             ref testIdIndex,
                             ref branch23Index,
+                            ref categoryIndex,
                             ref fundsIndex,
                             overrideIndexes);
                     }
@@ -130,6 +136,7 @@ namespace AutoActivator.Utils
                         identifierIndex = -1;
                         testIdIndex = -1;
                         branch23Index = -1;
+                        categoryIndex = -1;
                         fundsIndex = -1;
                         overrideIndexes.Clear();
                         continue;
@@ -183,9 +190,19 @@ namespace AutoActivator.Utils
                     testId = rawInput;
                 }
 
+                string? rawCategoryCell = categoryIndex >= 0 && categoryIndex < fieldCount
+                    ? CleanIdentifier(Convert.ToString(reader.GetValue(categoryIndex)) ?? string.Empty)
+                    : null;
+                ContractProductCategory? categoryOverride = ParseNullableCategory(rawCategoryCell);
+
                 bool? branch23Override = branch23Index >= 0 && branch23Index < fieldCount
                     ? ParseNullableBoolean(Convert.ToString(reader.GetValue(branch23Index)))
                     : null;
+
+                if (!branch23Override.HasValue && categoryOverride.HasValue)
+                {
+                    branch23Override = categoryOverride.Value.RequiresFundsAndVniJobs();
+                }
 
                 string? funds = fundsIndex >= 0 && fundsIndex < fieldCount
                     ? NullIfWhiteSpace(CleanIdentifier(Convert.ToString(reader.GetValue(fundsIndex)) ?? string.Empty))
@@ -204,12 +221,15 @@ namespace AutoActivator.Utils
                     }
                 }
 
+                ApplyCategoryProcessHintIfMissing(rowOverrides, categoryOverride, rawCategoryCell);
+
                 rows.Add(new BatchFileRow
                 {
                     RowNumber = excelRowNumber,
                     RawInput = rawInput,
                     TestId = testId,
                     Branch23Override = branch23Override,
+                    CategoryOverride = categoryOverride,
                     Funds = funds,
                     Overrides = rowOverrides
                 });
@@ -245,6 +265,7 @@ namespace AutoActivator.Utils
             int identifierIndex = -1;
             int testIdIndex = -1;
             int branch23Index = -1;
+            int categoryIndex = -1;
             int fundsIndex = -1;
             var overrideIndexes = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
@@ -283,6 +304,7 @@ namespace AutoActivator.Utils
                             ref identifierIndex,
                             ref testIdIndex,
                             ref branch23Index,
+                            ref categoryIndex,
                             ref fundsIndex,
                             overrideIndexes);
                     }
@@ -335,9 +357,19 @@ namespace AutoActivator.Utils
                     testId = rawInput;
                 }
 
+                string? rawCategoryCell = categoryIndex >= 0 && categoryIndex < columns.Count
+                    ? CleanIdentifier(columns[categoryIndex])
+                    : null;
+                ContractProductCategory? categoryOverride = ParseNullableCategory(rawCategoryCell);
+
                 bool? branch23Override = branch23Index >= 0 && branch23Index < columns.Count
                     ? ParseNullableBoolean(columns[branch23Index])
                     : null;
+
+                if (!branch23Override.HasValue && categoryOverride.HasValue)
+                {
+                    branch23Override = categoryOverride.Value.RequiresFundsAndVniJobs();
+                }
 
                 string? funds = fundsIndex >= 0 && fundsIndex < columns.Count
                     ? NullIfWhiteSpace(CleanIdentifier(columns[fundsIndex]))
@@ -356,12 +388,15 @@ namespace AutoActivator.Utils
                     }
                 }
 
+                ApplyCategoryProcessHintIfMissing(rowOverrides, categoryOverride, rawCategoryCell);
+
                 rows.Add(new BatchFileRow
                 {
                     RowNumber = lineNumber,
                     RawInput = rawInput,
                     TestId = testId,
                     Branch23Override = branch23Override,
+                    CategoryOverride = categoryOverride,
                     Funds = funds,
                     Overrides = rowOverrides
                 });
@@ -382,6 +417,7 @@ namespace AutoActivator.Utils
             ref int identifierIndex,
             ref int testIdIndex,
             ref int branch23Index,
+            ref int categoryIndex,
             ref int fundsIndex,
             IDictionary<string, int> overrideIndexes)
         {
@@ -398,6 +434,20 @@ namespace AutoActivator.Utils
                 header.Contains("branche 23"))
             {
                 branch23Index = columnIndex;
+                return;
+            }
+
+            if (header == "category" ||
+                header == "categorie" ||
+                header == "catégorie" ||
+                header == "profil" ||
+                header == "profile" ||
+                header == "productcategory" ||
+                header == "product category" ||
+                header == "type produit" ||
+                header == "typeproduit")
+            {
+                categoryIndex = columnIndex;
                 return;
             }
 
@@ -452,6 +502,89 @@ namespace AutoActivator.Utils
                 "CHANNEL" or "CHANNELCODE" => "CHANNEL",
                 _ => null
             };
+        }
+
+        public static ContractProductCategory? ParseNullableCategory(string? rawValue)
+        {
+            if (string.IsNullOrWhiteSpace(rawValue))
+            {
+                return null;
+            }
+
+            string normalized = CleanIdentifier(rawValue)
+                .ToUpperInvariant()
+                .Replace("_", " ")
+                .Replace("-", " ");
+
+            while (normalized.Contains("  ", StringComparison.Ordinal))
+            {
+                normalized = normalized.Replace("  ", " ", StringComparison.Ordinal);
+            }
+
+            if (normalized.Contains("C05", StringComparison.Ordinal))
+            {
+                if (normalized.Contains("AVEC", StringComparison.Ordinal) ||
+                    normalized.Contains("WITH", StringComparison.Ordinal) ||
+                    normalized.Contains("B23", StringComparison.Ordinal) ||
+                    normalized.Contains("BR23", StringComparison.Ordinal))
+                {
+                    return ContractProductCategory.C05_WithFunds;
+                }
+
+                if (normalized.Contains("SANS", StringComparison.Ordinal) ||
+                    normalized.Contains("WITHOUT", StringComparison.Ordinal) ||
+                    normalized.Contains("NO FUND", StringComparison.Ordinal) ||
+                    normalized.Contains("B21", StringComparison.Ordinal) ||
+                    normalized.Contains("BR21", StringComparison.Ordinal))
+                {
+                    return ContractProductCategory.C05_WithoutFunds;
+                }
+
+                return null;
+            }
+
+            if (normalized is "C01 B23" or "C01 BRANCH23" or "C01 BRANCH 23" or "C01 BRANCHE 23" or "B23" or "BR23" or "BRANCHE 23")
+            {
+                return ContractProductCategory.C01_Branch23;
+            }
+
+            if (normalized is "C01 B21" or "C01 BRANCH21" or "C01 BRANCH 21" or "C01 BRANCHE 21" or "B21" or "BR21" or "BRANCHE 21")
+            {
+                return ContractProductCategory.C01_Branch21;
+            }
+
+            return null;
+        }
+
+        private static void ApplyCategoryProcessHintIfMissing(
+            IDictionary<string, string> rowOverrides,
+            ContractProductCategory? categoryOverride,
+            string? rawCategoryCell)
+        {
+            if (rowOverrides.ContainsKey("PROCESS"))
+            {
+                return;
+            }
+
+            if (categoryOverride is ContractProductCategory.C05_WithoutFunds or ContractProductCategory.C05_WithFunds)
+            {
+                rowOverrides["PROCESS"] = "C05";
+                return;
+            }
+
+            if (categoryOverride is ContractProductCategory.C01_Branch21 or ContractProductCategory.C01_Branch23 &&
+                !string.IsNullOrWhiteSpace(rawCategoryCell) &&
+                rawCategoryCell.Contains("C01", StringComparison.OrdinalIgnoreCase))
+            {
+                rowOverrides["PROCESS"] = "C01";
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(rawCategoryCell) &&
+                string.Equals(rawCategoryCell.Trim(), "C05", StringComparison.OrdinalIgnoreCase))
+            {
+                rowOverrides["PROCESS"] = "C05";
+            }
         }
 
         private static bool? ParseNullableBoolean(string? value)

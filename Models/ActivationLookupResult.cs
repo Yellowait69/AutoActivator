@@ -7,10 +7,13 @@ namespace AutoActivator.Models
     /// <summary>
     /// Résultat de la résolution initiale d'un contrat ou d'un Demand ID.
     /// Contient les identifiants ELIA et LISA, le numéro de contrat JCL,
-    /// les informations de prime et le contexte de routing ELIA (Branche 21 / 23).
+    /// les informations de prime et le profil exact de routing (C01 B21/B23,
+    /// C05 Sans/Avec Fonds, Banque vs Broker).
     /// </summary>
     public sealed class ActivationLookupResult
     {
+        private ContractProductCategory _productCategory = ContractProductCategory.Unknown;
+
         public string RawInput { get; set; } = string.Empty;
 
         public bool IsDemandId { get; set; }
@@ -78,6 +81,16 @@ namespace AutoActivator.Models
 
         public int FundFeatureCount { get; set; }
 
+        public int ActiveFundFeatureCount
+        {
+            get => FundFeatureCount;
+            set => FundFeatureCount = Math.Max(0, value);
+        }
+
+        public int HistoricalFundFeatureCount { get; set; }
+
+        public int FormulaFeatureCount { get; set; }
+
         public bool FundFeatureCountEvaluated { get; set; }
 
         public bool IsActiveInLisa { get; set; }
@@ -101,10 +114,46 @@ namespace AutoActivator.Models
 
         public string RoutingDiagnostic { get; set; } = string.Empty;
 
+        public ContractProductCategory ProductCategory
+        {
+            get => _productCategory != ContractProductCategory.Unknown
+                ? _productCategory
+                : ContractProfileClassifier.ResolveCategory(
+                    ProcessCode,
+                    ProductCode,
+                    FundFeatureCount,
+                    ResolvedFunds,
+                    forceWithFunds: !ContractProfileClassifier.IsC05Process(ProcessCode) &&
+                                    (BranchClassification == ContractBranchClassification.Branch23 ||
+                                     BranchClassification == ContractBranchClassification.CompositeWithFunds));
+            set => _productCategory = value;
+        }
+
+        public DistributionChannel DistributionChannel =>
+            ContractProfileClassifier.ResolveDistributionChannel(
+                PaymentChannel,
+                BusinessChannel,
+                ChannelCode,
+                Bucp,
+                Cmdpmt);
+
+        public bool IsBrokerChannel => DistributionChannel == DistributionChannel.Broker;
+
+        public bool RequiresBrokerPauseBeforeD0 => IsBrokerChannel && !IsActiveInLisa;
+
+        public string CategoryDisplay => ProductCategory.ToDisplayBadge(ProcessCode);
+
+        public string PlannedJclSummary { get; set; } = string.Empty;
+
         public bool? IsBranch23
         {
             get
             {
+                if (ProductCategory != ContractProductCategory.Unknown)
+                {
+                    return ProductCategory.RequiresFundsAndVniJobs();
+                }
+
                 return BranchClassification switch
                 {
                     ContractBranchClassification.Branch23 => true,
@@ -124,6 +173,19 @@ namespace AutoActivator.Models
                     ? ContractBranchClassification.Branch23
                     : ContractBranchClassification.Standard;
 
+                if (ContractProfileClassifier.IsC05Process(ProcessCode))
+                {
+                    _productCategory = value.Value
+                        ? ContractProductCategory.C05_WithFunds
+                        : ContractProductCategory.C05_WithoutFunds;
+                }
+                else if (ContractProfileClassifier.IsBillingProcess(ProcessCode) || !string.IsNullOrWhiteSpace(ProductCode))
+                {
+                    _productCategory = value.Value
+                        ? ContractProductCategory.C01_Branch23
+                        : ContractProductCategory.C01_Branch21;
+                }
+
                 if (BranchDetectionSource == BranchDetectionSource.Unknown)
                 {
                     BranchDetectionSource = BranchDetectionSource.ManualOverride;
@@ -132,11 +194,13 @@ namespace AutoActivator.Models
         }
 
         public string BranchDisplay =>
-            IsBranch23 == true
-                ? "Branche 23"
-                : IsBranch23 == false || !string.IsNullOrWhiteSpace(ProductCode) || FoundInElia
-                    ? "Branche 21"
-                    : "N/A";
+            ProductCategory.IsC05()
+                ? CategoryDisplay
+                : IsBranch23 == true
+                    ? "Branche 23"
+                    : IsBranch23 == false || !string.IsNullOrWhiteSpace(ProductCode) || FoundInElia
+                        ? "Branche 21"
+                        : "N/A";
 
         public string DbDiagnosticStatus { get; set; } = "N/A";
 
@@ -190,15 +254,19 @@ namespace AutoActivator.Models
                 $"LISA={Display(LisaInternalId)}, " +
                 $"Product={Display(ProductCode)}, " +
                 $"Process={Display(ProcessCode)}, " +
+                $"Category={CategoryDisplay} ({ProductCategory}), " +
                 $"Channel={Display(ChannelCode)}, " +
                 $"BusinessChannel={ResolvedBusinessChannel}, " +
+                $"BrokerPause={(RequiresBrokerPauseBeforeD0 ? "YES" : "NO")}, " +
                 $"BUCP/CMDPMT={Display(Bucp)}/{Display(Cmdpmt)}, " +
                 $"RoutingRule={Display(RoutingRule)}, " +
                 $"RunDate={Display(RunDate)}, " +
                 $"RunDateSource={Display(RunDateSource)}, " +
                 $"Premium={Display(RawPremium)}, " +
                 $"PaymentMethod={Display(PaymentMethodCode)}, " +
-                $"FundFeatures={FundFeatureCount}, " +
+                $"ActiveFundFeatures={FundFeatureCount}, " +
+                $"HistoricalFundFeatures={HistoricalFundFeatureCount}, " +
+                $"FormulaFeatures={FormulaFeatureCount}, " +
                 $"Branch={BranchDisplay} ({BranchClassification}), " +
                 $"Routing={RoutingStatus}, " +
                 $"DBStatus={Display(DbDiagnosticStatus)}, " +

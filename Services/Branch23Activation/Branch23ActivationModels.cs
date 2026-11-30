@@ -1,3 +1,4 @@
+using AutoActivator.Models;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -155,10 +156,11 @@ namespace AutoActivator.Services.Branch23Activation
             Array.Empty<string>();
         public string Amount { get; init; } = string.Empty;
         public string Reason { get; init; } = string.Empty;
+        public bool AllowZeroPremium { get; init; }
 
         public bool IsResolved =>
             Selected != null &&
-            Selected.HasPositiveGrossPremium &&
+            (Selected.HasPositiveGrossPremium || AllowZeroPremium) &&
             !string.IsNullOrWhiteSpace(Amount);
     }
 
@@ -369,7 +371,7 @@ namespace AutoActivator.Services.Branch23Activation
             string result = (value ?? string.Empty)
                 .Trim()
                 .ToUpperInvariant();
-            return result.Length == 1
+            return result.Length == 1 && char.IsDigit(result[0])
                 ? result.PadLeft(2, '0')
                 : result;
         }
@@ -392,7 +394,7 @@ namespace AutoActivator.Services.Branch23Activation
     }
 
     /// <summary>
-    /// Complete set of business parameters for PREMELIA jobs.
+    /// Complete set of business parameters for PREMELIA / D0-D2 / LVDQ jobs.
     /// </summary>
     public sealed class Branch23ActivationPlan
     {
@@ -404,6 +406,12 @@ namespace AutoActivator.Services.Branch23Activation
         public string ApplicationChannel { get; init; } = string.Empty;
         public bool IsBranch23 { get; init; } = true;
         public bool ForceBranch23 { get; init; }
+        public ContractProductCategory ProductCategory { get; init; } =
+            ContractProductCategory.Unknown;
+        public DistributionChannel DistributionChannel { get; init; } =
+            DistributionChannel.Unknown;
+        public ActivationExecutionPhase ExecutionPhase { get; init; } =
+            ActivationExecutionPhase.StandardOrMixedPass;
         public Branch23StartEnd StartEnd { get; init; } =
             new Branch23StartEnd();
         public Branch23RunDate RunDate { get; init; } =
@@ -415,7 +423,6 @@ namespace AutoActivator.Services.Branch23Activation
         public string Diagnostic { get; init; } = string.Empty;
 
         public bool IsReady =>
-            !string.IsNullOrWhiteSpace(DemandId) &&
             !string.IsNullOrWhiteSpace(EliaId) &&
             StartEnd.IsResolved &&
             RunDate.IsResolved &&
@@ -426,8 +433,6 @@ namespace AutoActivator.Services.Branch23Activation
         {
             var issues = new List<string>();
 
-            if (string.IsNullOrWhiteSpace(DemandId))
-                issues.Add("Demand ID is missing.");
             if (string.IsNullOrWhiteSpace(EliaId))
                 issues.Add("ELIA ID is missing.");
             if (!StartEnd.IsResolved)

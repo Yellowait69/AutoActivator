@@ -18,34 +18,154 @@ namespace AutoActivator.Services
     /// Service principal de préparation et d'exécution d'une activation.
     /// Découpé en classes partielles :
     /// - ActivationDataService.cs : Planification et orchestration JCL ;
-    /// - ActivationDataService.Lookup.cs : Résolution SQL ELIA/LISA et classification Branche 21/23 ;
-    /// - ActivationDataService.Branch23.cs : Résolution de fonds et exécution Branche 23 ;
+    /// - ActivationDataService.Lookup.cs : Résolution SQL ELIA/LISA et classification C01 B21/B23 & C05 ;
+    /// - ActivationDataService.Branch23.cs : Résolution de fonds et exécution unifiée ;
     /// - ActivationDataService.Reporting.cs : Formatage des rapports détaillés.
     /// </summary>
     public sealed partial class ActivationDataService
     {
         private readonly PreActivationRoutingService _preActivationRoutingService;
         private readonly IActivationRoutingService _activationRoutingService;
+        private readonly BrokerPendingQueueService _brokerQueueService;
+
+        public BrokerPendingQueueService BrokerQueueService => _brokerQueueService;
 
         public ActivationDataService()
-            : this(new PreActivationRoutingService(), new ActivationRoutingService())
+            : this(new PreActivationRoutingService(), new ActivationRoutingService(), BrokerPendingQueueService.Default)
         {
         }
 
         public ActivationDataService(
             PreActivationRoutingService preActivationRoutingService)
-            : this(preActivationRoutingService, new ActivationRoutingService())
+            : this(preActivationRoutingService, new ActivationRoutingService(), BrokerPendingQueueService.Default)
         {
         }
 
         public ActivationDataService(
             PreActivationRoutingService preActivationRoutingService,
-            IActivationRoutingService activationRoutingService)
+            IActivationRoutingService activationRoutingService,
+            BrokerPendingQueueService? brokerQueueService = null)
         {
             _preActivationRoutingService = preActivationRoutingService
                 ?? throw new ArgumentNullException(nameof(preActivationRoutingService));
             _activationRoutingService = activationRoutingService
                 ?? throw new ArgumentNullException(nameof(activationRoutingService));
+            _brokerQueueService = brokerQueueService ?? BrokerPendingQueueService.Default;
+        }
+
+        /// <summary>
+        /// Pré-analyse SQL unitaire complète d'un Demand ID ou d'un N° de contrat (auto-complétion UI Lot 4).
+        /// En mode SqlAutocomplete (par défaut), ignore strictement toute surcharge globale UI pour respecter
+        /// le ProcessCode et le ChannelCode SQL propres au contrat.
+        /// </summary>
+        public async Task<SingleInputPreAnalysisResult> PreAnalyzeSingleInputAsync(
+            string rawInput,
+            string envSuffix,
+            string cus = "MDEEM",
+            bool forceBranch23 = false,
+            ActivationInputMode inputMode = ActivationInputMode.SqlAutocomplete,
+            IReadOnlyDictionary<string, string>? overrides = null,
+            ActivationJobSelection? requestedSelection = null,
+            bool skipPrime = false,
+            CancellationToken token = default)
+        {
+            inputMode.EnsureDefined();
+            string cleaned = CleanInput(rawInput);
+            if (string.IsNullOrWhiteSpace(cleaned))
+            {
+                throw new ArgumentException("A contract number or Demand ID is required.", nameof(rawInput));
+            }
+
+            string normalizedEnv = Settings.NormalizeEnvironmentSuffix(envSuffix);
+            string effectiveCus = string.IsNullOrWhiteSpace(cus) ? "MDEEM" : CleanInput(cus).ToUpperInvariant();
+            bool initialIsDemandId = ExcelHelper.IsDemandIdInput(cleaned);
+
+            IReadOnlyDictionary<string, string>? protectedOverrides =
+                inputMode.AllowsManualOverrides() && overrides != null
+                    ? overrides
+                    : null;
+
+            ActivationLookupResult lookup = await ResolveContractForActivationAsync(
+                    cleaned,
+                    initialIsDemandId,
+                    normalizedEnv,
+                    token)
+                .ConfigureAwait(false);
+
+            PreActivationRoutingInfo? routing = null;
+            string demandCandidate = lookup.IsDemandId ? cleaned : lookup.DemandId;
+            if (!IsMissingValue(demandCandidate) &&
+                long.TryParse(demandCandidate, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+            {
+                try
+                {
+                    PreActivationRoutingInfo candidateRouting =
+                        await ResolvePreActivationRoutingInEnvironmentAsync(demandCandidate, normalizedEnv, token)
+                            .ConfigureAwait(false);
+                    if (candidateRouting.RoutingStatus != PreActivationRoutingStatus.DemandNotFound)
+                    {
+                        routing = candidateRouting;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"[PreAnalyzeSingleInput] Routing enrichment note: {ex.Message}");
+                }
+            }
+
+            AutomaticActivationPlan plan = await ResolveAutomaticActivationPlanAsync(
+                    cleaned,
+                    lookup.IsDemandId,
+                    normalizedEnv,
+                    effectiveCus,
+                    forceBranch23,
+                    inputMode,
+                    protectedOverrides,
+                    token,
+                    lookup,
+                    routing)
+                .ConfigureAwait(false);
+
+            DistributionChannel distributionChannel = ContractProfileClassifier.ResolveDistributionChannel(
+                plan.PaymentChannel,
+                plan.ResolvedChannel,
+                plan.ChannelCode,
+                plan.Bucp,
+                plan.PaymentCommand);
+
+            JclRoutingDecision jclDecision = JclRoutingPolicyService.Default.Resolve(
+                productCategory: plan.ProductCategory,
+                distributionChannel: distributionChannel,
+                executionPhase: skipPrime
+                    ? ActivationExecutionPhase.SkipPrimeReplay
+                    : ActivationExecutionPhase.StandardOrMixedPass,
+                processCode: plan.ProcessCode,
+                productCode: plan.ProductCode,
+                activeFundFeatureCount: plan.FundFeatureCount,
+                resolvedFunds: plan.ResolvedFunds,
+                requestedSelection: requestedSelection,
+                skipPrime: skipPrime,
+                branch23ActivationOnly: Settings.Branch23Activation.Branch23ActivationOnly,
+                forceWithFunds: forceBranch23,
+                isAlreadyActiveInLisa: plan.IsAlreadyActive);
+
+            IReadOnlyList<ActivationPlanIssue> issues = plan.Validate();
+
+            return new SingleInputPreAnalysisResult
+            {
+                RawInput = cleaned,
+                IsDemandId = lookup.IsDemandId,
+                Environment = normalizedEnv,
+                Lookup = lookup,
+                PreActivationRouting = routing,
+                Plan = plan,
+                JclDecision = jclDecision,
+                ValidationIssues = issues
+            };
         }
 
         public string FormatContractForJcl(string rawContract)
@@ -169,6 +289,7 @@ namespace AutoActivator.Services
                 lookup.ChannelCode, effectiveOverrides, inputMode, "CHANNEL");
             string processCode = ResolveOverride(
                 lookup.ProcessCode, effectiveOverrides, inputMode, "PROCESS");
+            bool isC05Process = ContractProfileClassifier.IsC05Process(processCode);
 
             ActivationRoutingResult paymentRouting =
                 _activationRoutingService.Resolve(
@@ -208,21 +329,13 @@ namespace AutoActivator.Services
                 ["ChannelCode"] = IsOverride(effectiveOverrides, inputMode, "CHANNEL")
                     ? "Manual override" : "SQL TB5HDMD",
                 ["GrossPremium"] = IsOverride(effectiveOverrides, inputMode, "AMOUNT")
-                    ? "Manual override" : "SQL TB5UPRP",
+                    ? "Manual override" : (isC05Process && grossPremium <= 0m ? "N/A (C05)" : "SQL TB5UPRP"),
                 ["RunDate"] = runDateSource,
                 ["BUCP"] = paymentRouting.IsOverrideApplied
                     ? "Manual override" : "Channel routing matrix",
                 ["CMDPMT"] = paymentRouting.IsOverrideApplied
                     ? "Manual override" : "Channel routing matrix"
             };
-
-            bool effectiveIsBranch23 =
-                forceBranch23 ||
-                lookup.IsBranch23 == true ||
-                planRouting?.IsBranch23 == true ||
-                Settings.PreActivationRouting.IsKnownBranch23Product(lookup.ProductCode) ||
-                lookup.FundFeatureCount > 0 ||
-                (planRouting?.FundFeatureCount ?? 0) > 0;
 
             var resolvedFundsList = new List<string>();
             string fundsSourceText = string.Empty;
@@ -252,10 +365,26 @@ namespace AutoActivator.Services
                     : lookup.FundsSource;
             }
 
-            if (effectiveIsBranch23 &&
+            int rawActiveFundCount = Math.Max(
+                lookup.FundFeatureCount,
+                planRouting?.ActiveFundFeatureCount ?? 0);
+            int historicalFundCount = Math.Max(
+                lookup.HistoricalFundFeatureCount,
+                planRouting?.HistoricalFundFeatureCount ?? 0);
+            int formulaCount = Math.Max(
+                lookup.FormulaFeatureCount,
+                planRouting?.FormulaFeatureCount ?? 0);
+
+            bool shouldProbeMissingFundCodes =
                 resolvedFundsList.Count == 0 &&
                 !IsMissingValue(lookup.JclContract) &&
-                string.IsNullOrWhiteSpace(lookup.FundsSource))
+                string.IsNullOrWhiteSpace(lookup.FundsSource) &&
+                (forceBranch23 ||
+                 rawActiveFundCount > 0 ||
+                 formulaCount > 0 ||
+                 (!isC05Process && Settings.PreActivationRouting.IsKnownBranch23Product(lookup.ProductCode)));
+
+            if (shouldProbeMissingFundCodes)
             {
                 try
                 {
@@ -264,7 +393,8 @@ namespace AutoActivator.Services
                         DemandId = lookup.DemandId,
                         EliaUconId = lookup.EliaUconId,
                         ResolvedContract = lookup.ContractNumber,
-                        JclContract = lookup.JclContract
+                        JclContract = lookup.JclContract,
+                        ProcessCode = processCode
                     };
                     var preFunds = await ResolveBranch23PreActivationFundsAsync(
                             probeTrace,
@@ -280,7 +410,10 @@ namespace AutoActivator.Services
                             resolvedFundsList.Add(f.Trim().ToUpperInvariant());
                         }
                     }
-                    fundsSourceText = preFunds.Source;
+                    if (preFunds.Funds.Count > 0)
+                    {
+                        fundsSourceText = preFunds.Source;
+                    }
                 }
                 catch (OperationCanceledException)
                 {
@@ -297,19 +430,38 @@ namespace AutoActivator.Services
                 .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            int effectiveFundCount = Math.Max(
-                Math.Max(lookup.FundFeatureCount, planRouting?.FundFeatureCount ?? 0),
-                distinctResolvedFunds.Count);
+            int effectiveFundCount = Math.Max(rawActiveFundCount, distinctResolvedFunds.Count);
 
-            if (effectiveFundCount > 0)
-            {
-                effectiveIsBranch23 = true;
-            }
+            ContractProductCategory productCategory = ContractProfileClassifier.ResolveCategory(
+                processCode,
+                lookup.ProductCode,
+                effectiveFundCount,
+                distinctResolvedFunds,
+                forceWithFunds: forceBranch23 ||
+                                (!isC05Process &&
+                                 (lookup.IsBranch23 == true ||
+                                  planRouting?.IsBranch23 == true ||
+                                  Settings.PreActivationRouting.IsKnownBranch23Product(lookup.ProductCode))));
+
+            bool effectiveIsBranch23 = forceBranch23 || productCategory.RequiresFundsAndVniJobs();
+
+            DistributionChannel distributionChannel = ContractProfileClassifier.ResolveDistributionChannel(
+                paymentRouting.PaymentChannel,
+                paymentRouting.ResolvedChannel,
+                channelCode,
+                paymentRouting.Bucp,
+                paymentRouting.PaymentCommand);
+
+            string plannedJclSummary = JclRoutingPolicyService.Default.BuildPlannedPreview(
+                productCategory,
+                distributionChannel,
+                processCode,
+                alreadyActive);
 
             if (!lookup.FoundInElia || IsMissingValue(lookup.ContractNumber))
             {
                 string notFoundDetail = lookup.FoundInElia
-                    ? $"BLOCKED_CONTRACT_NOT_FOUND: Demand ID '{input}' trouvé dans ELIA ({environment}, UCON={DisplayValue(lookup.EliaUconId)}, {(effectiveIsBranch23 ? "Branche 23" : "Branche 21")}) mais aucun N° de contrat externe (IT5UCONLREFEXN) n'est attribué dans TB5UCON [Statut: {lookup.DbDiagnosticStatus}]"
+                    ? $"BLOCKED_CONTRACT_NOT_FOUND: Demand ID '{input}' trouvé dans ELIA ({environment}, UCON={DisplayValue(lookup.EliaUconId)}, {productCategory.ToDisplayBadge(processCode)}) mais aucun N° de contrat externe (IT5UCONLREFEXN) n'est attribué dans TB5UCON [Statut: {lookup.DbDiagnosticStatus}]"
                     : $"BLOCKED_CONTRACT_NOT_FOUND: '{input}' introuvable dans ELIA ({environment}) [Statut: {lookup.DbDiagnosticStatus}]";
 
                 if (!string.IsNullOrWhiteSpace(lookup.DbError))
@@ -318,7 +470,6 @@ namespace AutoActivator.Services
                 }
                 else if (existingLookup == null)
                 {
-                    // Uniquement en mode Unitaire : vérification rapide (1 requête) sur l'autre environnement (D000 <-> Q000)
                     string otherEnv = string.Equals(environment, "Q000", StringComparison.OrdinalIgnoreCase)
                         ? "D000"
                         : "Q000";
@@ -393,13 +544,15 @@ namespace AutoActivator.Services
                     RoutingRule = paymentRouting.Rule,
                     RoutingStatus = paymentRouting.Status.ToString(),
                     FundFeatureCount = effectiveFundCount,
+                    HistoricalFundFeatureCount = historicalFundCount,
+                    FormulaFeatureCount = formulaCount,
                     ResolvedFunds = distinctResolvedFunds,
                     FundsSource = fundsSourceText,
+                    ProductCategory = productCategory,
+                    PlannedJclSummary = plannedJclSummary,
                     BranchClassification = effectiveIsBranch23
                         ? ContractBranchClassification.Branch23
-                        : lookup.BranchClassification != ContractBranchClassification.Unknown
-                            ? lookup.BranchClassification
-                            : ContractBranchClassification.Standard,
+                        : ContractBranchClassification.Standard,
                     BranchDetectionSource = lookup.BranchDetectionSource,
                     BranchDetectionReason = lookup.BranchDetectionReason,
                     IsBranch23 = effectiveIsBranch23,
@@ -411,13 +564,30 @@ namespace AutoActivator.Services
                 };
             }
 
+            bool isBroker = distributionChannel == DistributionChannel.Broker;
+            bool blockedByMissingPremium = grossPremium <= 0m && !isC05Process;
+
             string diagnostic = alreadyActive
                 ? "ALREADY_ACTIVATED"
                 : !paymentRouting.IsResolved
                     ? paymentRouting.DiagnosticCode
-                    : grossPremium <= 0m
+                    : blockedByMissingPremium
                         ? "BLOCKED_NO_POSITIVE_PREMIUM"
-                        : "READY_FOR_PRE_ACTIVATION";
+                        : isBroker
+                            ? (isC05Process
+                                ? "READY_BROKER_C05_PAUSE_BEFORE_D0"
+                                : "READY_BROKER_PRE_D0_THEN_PAUSE")
+                            : (isC05Process
+                                ? "READY_FOR_C05_ACTIVATION"
+                                : "READY_FOR_PRE_ACTIVATION");
+
+            ActivationResumeStrategy resumeStrategy = alreadyActive
+                ? ActivationResumeStrategy.AlreadyActive
+                : (!paymentRouting.IsResolved || blockedByMissingPremium)
+                    ? ActivationResumeStrategy.Blocked
+                    : isBroker
+                        ? ActivationResumeStrategy.PauseBeforeD0ForBrokerWeb
+                        : ActivationResumeStrategy.FullActivation;
 
             return new AutomaticActivationPlan
             {
@@ -462,20 +632,20 @@ namespace AutoActivator.Services
                 RoutingRule = paymentRouting.Rule,
                 RoutingStatus = paymentRouting.Status.ToString(),
                 FundFeatureCount = effectiveFundCount,
+                HistoricalFundFeatureCount = historicalFundCount,
+                FormulaFeatureCount = formulaCount,
                 ResolvedFunds = distinctResolvedFunds,
                 FundsSource = fundsSourceText,
+                ProductCategory = productCategory,
+                PlannedJclSummary = plannedJclSummary,
                 BranchClassification = effectiveIsBranch23
                     ? ContractBranchClassification.Branch23
-                    : lookup.BranchClassification != ContractBranchClassification.Unknown
-                        ? lookup.BranchClassification
-                        : ContractBranchClassification.Standard,
+                    : ContractBranchClassification.Standard,
                 BranchDetectionSource = lookup.BranchDetectionSource,
                 BranchDetectionReason = lookup.BranchDetectionReason,
                 IsBranch23 = effectiveIsBranch23,
                 IsAlreadyActive = alreadyActive,
-                ResumeStrategy = alreadyActive
-                    ? ActivationResumeStrategy.AlreadyActive
-                    : ActivationResumeStrategy.FullActivation,
+                ResumeStrategy = resumeStrategy,
                 ValueSources = sources,
                 Overrides = effectiveOverrides,
                 Diagnostic = diagnostic
@@ -614,7 +784,8 @@ namespace AutoActivator.Services
             IBranch23FundSource? branch23FundSource = null,
             bool branch23ActivationOnly = false,
             ActivationJobSelection? jobSelection = null,
-            bool manualPaymentOverride = false)
+            bool manualPaymentOverride = false,
+            ActivationExecutionPhase executionPhase = ActivationExecutionPhase.StandardOrMixedPass)
         {
             token.ThrowIfCancellationRequested();
 
@@ -630,7 +801,10 @@ namespace AutoActivator.Services
                 trace != null &&
                 !IsMissingValue(trace.ResolvedContract) &&
                 !IsMissingValue(trace.RunDate) &&
-                (!IsMissingValue(trace.EliaChannelCode) || manualPaymentOverride);
+                (!IsMissingValue(trace.EliaChannelCode) ||
+                 (!IsMissingValue(trace.Bucp) && !IsMissingValue(trace.Cmdpmt)) ||
+                 manualPaymentOverride ||
+                 executionPhase == ActivationExecutionPhase.BrokerResumeFromD0);
 
             PreActivationRoutingInfo? routing = null;
             if (!traceAlreadyResolved)
@@ -652,25 +826,28 @@ namespace AutoActivator.Services
                     $"Contract={DisplayValue(routing.ContractNumber)}, " +
                     $"Product={DisplayValue(routing.ProductCode)}, " +
                     $"Process={DisplayValue(routing.ProcessCode)}, " +
+                    $"Category={routing.CategoryDisplay}, " +
                     $"Channel={DisplayValue(routing.ChannelCode)}, " +
                     $"Branch={routing.BranchDisplay} ({routing.BranchClassification}), " +
                     $"Status={routing.RoutingStatus}.");
 
-                if (routing.IsBranch23)
-                {
-                    isBranch23 = true;
-
-                    if (trace != null)
-                    {
-                        trace.IsBranch23 = true;
-                        trace.Branch23Source =
-                            routing.BranchDetectionSource + ": " + routing.BranchDetectionReason;
-                    }
-                }
-
                 if (PreActivationRoutingService.IsSupportedActivationProcess(routing.ProcessCode))
                 {
                     channel = routing.ProcessCode;
+                }
+
+                isBranch23 = routing.ProductCategory.RequiresFundsAndVniJobs() || isBranch23;
+                if (ContractProfileClassifier.IsC05Process(channel) &&
+                    routing.ProductCategory == ContractProductCategory.C05_WithoutFunds)
+                {
+                    isBranch23 = false;
+                }
+
+                if (trace != null)
+                {
+                    trace.IsBranch23 = isBranch23;
+                    trace.Branch23Source =
+                        routing.BranchDetectionSource + ": " + routing.BranchDetectionReason;
                 }
 
                 if (!TryParsePositiveAmount(amount, out _) &&
@@ -682,13 +859,24 @@ namespace AutoActivator.Services
                 }
             }
 
-            if (trace != null &&
-                (trace.IsBranch23 ||
-                 Settings.PreActivationRouting.IsKnownBranch23Product(trace.ProductCode) ||
-                 trace.FundFeatureCount > 0))
+            if (trace != null)
             {
-                isBranch23 = true;
-                trace.IsBranch23 = true;
+                string effectiveProc = !string.IsNullOrWhiteSpace(channel) ? channel : trace.ProcessCode;
+                ContractProductCategory traceCategory =
+                    executionPhase == ActivationExecutionPhase.BrokerResumeFromD0 &&
+                    trace.ProductCategory != ContractProductCategory.Unknown
+                        ? trace.ProductCategory
+                        : ContractProfileClassifier.ResolveCategory(
+                            effectiveProc,
+                            trace.ProductCode,
+                            trace.FundFeatureCount,
+                            trace.Branch23Funds,
+                            forceWithFunds: !ContractProfileClassifier.IsC05Process(effectiveProc) &&
+                                            (isBranch23 || trace.IsBranch23));
+
+                trace.ProductCategory = traceCategory;
+                isBranch23 = traceCategory.RequiresFundsAndVniJobs();
+                trace.IsBranch23 = isBranch23;
             }
 
             string manualBucpCandidate = AutomaticActivationPlan.NormalizeBucp(bucp);
@@ -723,6 +911,8 @@ namespace AutoActivator.Services
                 {
                     trace.Bucp = (bucp ?? string.Empty).Trim().PadLeft(5, '0');
                     trace.Cmdpmt = cmdpmt ?? string.Empty;
+                    trace.PaymentChannel = automaticPaymentRouting.PaymentChannel;
+                    trace.BusinessChannel = automaticPaymentRouting.ResolvedChannel;
                     trace.RoutingDiagnostic =
                         automaticPaymentRouting.Rule +
                         " | BusinessChannel=" +
@@ -762,29 +952,27 @@ namespace AutoActivator.Services
                     ? trace!.EliaChannelCode
                     : !IsMissingValue(trace?.BusinessChannel)
                         ? trace!.BusinessChannel
-                        : channel;
+                        : null;
 
-                var confirmedRouting = PreActivationRoutingService.ResolveConfirmedPaymentRouting(candidateChannel);
-                if (!string.IsNullOrWhiteSpace(confirmedRouting.Bucp) && !string.IsNullOrWhiteSpace(confirmedRouting.Cmdpmt))
+                if (!string.IsNullOrWhiteSpace(candidateChannel))
                 {
-                    if (string.IsNullOrWhiteSpace(normalizedBucpInput))
+                    var confirmedRouting = PreActivationRoutingService.ResolveConfirmedPaymentRouting(candidateChannel);
+                    if (!string.IsNullOrWhiteSpace(confirmedRouting.Bucp) && !string.IsNullOrWhiteSpace(confirmedRouting.Cmdpmt))
                     {
-                        normalizedBucpInput = confirmedRouting.Bucp;
-                    }
+                        if (string.IsNullOrWhiteSpace(normalizedBucpInput))
+                        {
+                            normalizedBucpInput = confirmedRouting.Bucp;
+                        }
 
-                    if (string.IsNullOrWhiteSpace(normalizedCmdpmtInput))
-                    {
-                        normalizedCmdpmtInput = confirmedRouting.Cmdpmt;
+                        if (string.IsNullOrWhiteSpace(normalizedCmdpmtInput))
+                        {
+                            normalizedCmdpmtInput = confirmedRouting.Cmdpmt;
+                        }
                     }
                 }
             }
 
-            bool bypassBilling =
-                skipPrime ||
-                string.Equals(channel, "C05", StringComparison.OrdinalIgnoreCase);
-
-            if (!bypassBilling &&
-                (string.IsNullOrWhiteSpace(normalizedBucpInput) || string.IsNullOrWhiteSpace(normalizedCmdpmtInput)))
+            if (string.IsNullOrWhiteSpace(normalizedBucpInput) || string.IsNullOrWhiteSpace(normalizedCmdpmtInput))
             {
                 ActivationLookupResult fallbackLookup = await ResolveContractForActivationAsync(
                         contract,
@@ -807,6 +995,15 @@ namespace AutoActivator.Services
                 {
                     trace.EliaChannelCode = fallbackLookup.ChannelCode;
                 }
+
+                if (trace != null && string.IsNullOrWhiteSpace(trace.ProcessCode) && !IsMissingValue(fallbackLookup.ProcessCode))
+                {
+                    trace.ProcessCode = fallbackLookup.ProcessCode;
+                    if (PreActivationRoutingService.IsSupportedActivationProcess(fallbackLookup.ProcessCode))
+                    {
+                        channel = fallbackLookup.ProcessCode;
+                    }
+                }
             }
 
             string paddedBucp = string.IsNullOrWhiteSpace(normalizedBucpInput)
@@ -820,7 +1017,7 @@ namespace AutoActivator.Services
                     StartTime = DateTime.Now,
                     FinalStatus = "RUNNING",
                     IsBranch23 = isBranch23,
-                    Branch23Source = isBranch23 ? "UnifiedWorkflow(Branch23)" : "UnifiedWorkflow(Branch21)"
+                    Branch23Source = isBranch23 ? "UnifiedWorkflow(WithFunds)" : "UnifiedWorkflow(WithoutFunds)"
                 };
 
             await ExecuteUnifiedActivationWorkflowAsync(
@@ -847,7 +1044,8 @@ namespace AutoActivator.Services
                     branch23ActivationOnly,
                     manualPaymentOverride,
                     amount,
-                    routing)
+                    routing,
+                    executionPhase)
                 .ConfigureAwait(false);
         }
 

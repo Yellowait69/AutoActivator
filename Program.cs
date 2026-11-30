@@ -1,3 +1,8 @@
+using AutoActivator.Config;
+using AutoActivator.Models;
+using AutoActivator.Services;
+using AutoActivator.Sql;
+using AutoActivator.Utils;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -5,9 +10,6 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using AutoActivator.Config;
-using AutoActivator.Services;
-using AutoActivator.Utils;
 
 namespace AutoActivator
 {
@@ -18,10 +20,20 @@ namespace AutoActivator
             try
             {
                 Settings.EnsureDirectoriesExist();
+                SqlQueries.ValidateRequiredQueries();
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[ERROR] Unable to create directories: {ex.Message}");
+                Console.WriteLine($"[ERROR] Initialization failed: {ex.Message}");
+                return;
+            }
+
+            if (args != null && args.Any(a =>
+                    string.Equals(a, "--help", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(a, "-h", StringComparison.OrdinalIgnoreCase)))
+            {
+                PrintCliHelp();
+                return;
             }
 
             while (true)
@@ -31,13 +43,18 @@ namespace AutoActivator
                 Console.WriteLine("==================================================");
                 Console.WriteLine("1. Run Single Extraction (LISA & ELIA)");
                 Console.WriteLine("2. Run Batch Extraction (CSV / Excel)");
-                Console.WriteLine("3. Run Massive Batch Activation");
+                Console.WriteLine("3. Run Massive Batch Activation (C01/C05, Bank & Broker Pass 1)");
                 Console.WriteLine("4. Run Comparison");
+                Console.WriteLine("5. Resume Pending Broker Queue (Pass 2 from LI1J04D0)");
                 Console.WriteLine("0. Exit");
                 Console.WriteLine("==================================================");
                 Console.Write("Your choice: ");
 
-                var choice = Console.ReadLine()?.Trim();
+                string? choice = Console.ReadLine()?.Trim();
+                if (choice == null)
+                {
+                    return;
+                }
 
                 switch (choice)
                 {
@@ -53,6 +70,9 @@ namespace AutoActivator
                     case "4":
                         RunComparison();
                         break;
+                    case "5":
+                        await RunResumePendingBrokersAsync();
+                        break;
                     case "0":
                         return;
                     default:
@@ -60,6 +80,14 @@ namespace AutoActivator
                         break;
                 }
             }
+        }
+
+        public static void PrintCliHelp()
+        {
+            Console.WriteLine("AutoActivator CLI (--cli)");
+            Console.WriteLine("Supported profiles : C01 B21, C01 B23, C05 Sans Fonds, C05 Avec Fonds");
+            Console.WriteLine("Supported channels : Bank (1-pass continuous) & Broker (2-pass pause before LI1J04D0)");
+            Console.WriteLine("Environments       : D000 (IM7T) | Q000 (IM7C)");
         }
 
         // -----------------------------------------------------------
@@ -74,7 +102,10 @@ namespace AutoActivator
             Console.Write(isDemandId ? "Enter Demand ID: " : "Enter the contract number (e.g., 182-2728195-31): ");
             string? input = Console.ReadLine()?.Trim();
 
-            if (string.IsNullOrWhiteSpace(input)) return;
+            if (string.IsNullOrWhiteSpace(input))
+            {
+                return;
+            }
 
             Console.Write("Environment suffix (e.g., D000 or Q000) [D000]: ");
             string envSuffix = Settings.NormalizeEnvironmentSuffix(Console.ReadLine());
@@ -83,9 +114,11 @@ namespace AutoActivator
 
             try
             {
-                var result = await extractionService.PerformExtractionAsync(input, envSuffix, true, isDemandId);
-                Console.WriteLine($"\nExtraction completed! Status: {(result.InternalId == "Not found" || result.InternalId == "Error" ? "KO" : "OK")}");
-                Console.WriteLine($"Contract: {result.ContractReference} | Internal ID: {result.InternalId} | Premium: {result.Premium}");
+                ExtractionResult result = await extractionService.PerformExtractionAsync(input, envSuffix, true, isDemandId);
+                Console.WriteLine(
+                    $"\nExtraction completed! State: {result.LisaState} | Category: {result.BranchDisplay} | Channel: {result.DistributionChannel}");
+                Console.WriteLine(
+                    $"Contract: {result.ContractReference} | Internal ID: {result.InternalId} | Premium: {result.Premium}");
                 if (!string.IsNullOrEmpty(result.FilePath))
                 {
                     Console.WriteLine($"File generated in:\n--> {result.FilePath}");
@@ -131,7 +164,8 @@ namespace AutoActivator
                         if (!string.Equals(info.Status, "SUBSTEP", StringComparison.OrdinalIgnoreCase) &&
                             !string.Equals(info.Status, "STARTING", StringComparison.OrdinalIgnoreCase))
                         {
-                            Console.WriteLine($"[{info.CurrentItem}/{info.TotalItems}] Row {info.RowNum} | {info.ContractId} | {info.Status}");
+                            Console.WriteLine(
+                                $"[{info.CurrentItem}/{info.TotalItems}] Row {info.RowNum} | {info.ContractId} | {info.BranchDisplay} | {info.LisaState}");
                         }
                     },
                     isDemandId,
@@ -146,7 +180,7 @@ namespace AutoActivator
         }
 
         // -----------------------------------------------------------
-        // 3. ACTIVATION (Mode MASSIVE BATCH)
+        // 3. ACTIVATION (Mode MASSIVE BATCH — SQL Autocomplete C01/C05)
         // -----------------------------------------------------------
         private static async Task RunActivationAsync()
         {
@@ -163,8 +197,8 @@ namespace AutoActivator
             string password = Console.ReadLine()?.Trim() ?? string.Empty;
 
             Console.WriteLine("\nHow do you want to load the contracts?");
-            Console.WriteLine("1. Enter a single contract manually");
-            Console.WriteLine($"2. Load a list from a text file (located in '{Settings.InputDir}')");
+            Console.WriteLine("1. Enter a single contract / Demand ID manually");
+            Console.WriteLine($"2. Load a list from a file (located in '{Settings.InputDir}')");
             Console.Write("Choice: ");
             string? inputChoice = Console.ReadLine()?.Trim();
 
@@ -172,7 +206,7 @@ namespace AutoActivator
 
             if (inputChoice == "1")
             {
-                Console.Write("Enter contract number (e.g., 182-2728195-31): ");
+                Console.Write("Enter contract number or Demand ID: ");
                 string? contract = Console.ReadLine()?.Trim();
                 if (!string.IsNullOrWhiteSpace(contract))
                 {
@@ -182,15 +216,15 @@ namespace AutoActivator
             else if (inputChoice == "2")
             {
                 Console.Write("Enter the file name (e.g., contrats.txt): ");
-                string fileName = Console.ReadLine()?.Trim() ?? "";
+                string fileName = Console.ReadLine()?.Trim() ?? string.Empty;
                 string filePath = Path.Combine(Settings.InputDir, fileName);
 
                 if (File.Exists(filePath))
                 {
                     contractsToProcess = File.ReadAllLines(filePath)
-                                             .Where(line => !string.IsNullOrWhiteSpace(line))
-                                             .Select(line => line.Trim())
-                                             .ToList();
+                        .Where(line => !string.IsNullOrWhiteSpace(line))
+                        .Select(line => line.Trim())
+                        .ToList();
                     Console.WriteLine($"\n[INFO] Successfully loaded {contractsToProcess.Count} contracts from {fileName}.");
                 }
                 else
@@ -224,27 +258,27 @@ namespace AutoActivator
                 var dataService = new ActivationDataService();
                 var batchActivationService = new BatchActivationService(dataService);
 
-                Console.WriteLine($"\n[INFO] Launching Bulk Activation for {contractsToProcess.Count} item(s)...");
+                Console.WriteLine($"\n[INFO] Launching SQL-Autocompleted Activation for {contractsToProcess.Count} item(s)...");
 
                 var result = await batchActivationService.RunBatchAsync(
                     filePath: tempCsvPath,
                     isDemandId: false,
                     envValue: envLetter,
                     cus: cus,
-                    bucp: "80819",
-                    cmdpmt: "H",
-                    channel: "C01",
+                    bucp: string.Empty,
+                    cmdpmt: string.Empty,
+                    channel: string.Empty,
                     skipPrime: false,
                     username: username,
                     password: password,
                     outputDir: Settings.OutputDir,
                     onProgress: msg => Console.WriteLine(msg),
-                    token: CancellationToken.None
-                );
+                    token: CancellationToken.None);
 
                 Console.WriteLine("\n==================================================");
                 Console.WriteLine("BATCH ACTIVATION PROCESS FINISHED!");
-                Console.WriteLine($"Success: {result.successCount} | Already Active: {result.alreadyActiveCount} | Errors: {result.errorCount}");
+                Console.WriteLine(
+                    $"Success: {result.successCount} | Paused Broker Web: {result.pausedBrokerCount} | Already Active: {result.alreadyActiveCount} | Errors: {result.errorCount}");
                 Console.WriteLine($"Report saved at: {result.reportPath}");
                 Console.WriteLine("==================================================");
             }
@@ -273,7 +307,10 @@ namespace AutoActivator
             Console.Write("Path to Target File (e.g., snapshot/ExtractionLISA_...): ");
             string? targetFile = Console.ReadLine()?.Trim('\"', ' ');
 
-            if (string.IsNullOrWhiteSpace(baseFile) || string.IsNullOrWhiteSpace(targetFile) || !File.Exists(baseFile) || !File.Exists(targetFile))
+            if (string.IsNullOrWhiteSpace(baseFile) ||
+                string.IsNullOrWhiteSpace(targetFile) ||
+                !File.Exists(baseFile) ||
+                !File.Exists(targetFile))
             {
                 Console.WriteLine("[ERROR] One or both files do not exist.");
                 return;
@@ -284,7 +321,7 @@ namespace AutoActivator
             {
                 var report = orchestrator.RunFullComparison(baseFile, targetFile);
 
-                Console.WriteLine($"\n=== COMPARISON REPORT ===");
+                Console.WriteLine("\n=== COMPARISON REPORT ===");
                 Console.WriteLine($"Global Success: {report.GlobalSuccessPercentage}%");
                 Console.WriteLine($"Total Rows Compared: {report.TotalRowsCompared}");
                 Console.WriteLine($"Total Differences: {report.TotalDifferencesFound}\n");
@@ -302,6 +339,67 @@ namespace AutoActivator
             {
                 Console.WriteLine($"[ERROR] Comparison failed:\n{ex}");
             }
+        }
+
+        // -----------------------------------------------------------
+        // 5. RESUME PENDING BROKER QUEUE (PASS 2 FROM LI1J04D0)
+        // -----------------------------------------------------------
+        private static async Task RunResumePendingBrokersAsync()
+        {
+            Console.WriteLine("\n--- Resume Pending Broker Queue (Pass 2 from LI1J04D0) ---");
+            Console.Write("Environment suffix (D000 or Q000) [D000]: ");
+            string envSuffix = Settings.NormalizeEnvironmentSuffix(Console.ReadLine());
+
+            var dataService = new ActivationDataService();
+            IReadOnlyList<PendingBrokerActivationItem> items =
+                await dataService.BrokerQueueService.GetItemsByEnvironmentAsync(envSuffix);
+
+            if (items.Count == 0)
+            {
+                Console.WriteLine($"[INFO] No pending Broker contracts in queue for {envSuffix}.");
+                return;
+            }
+
+            Console.WriteLine($"\nPending Broker contracts for {envSuffix} ({items.Count}):");
+            foreach (PendingBrokerActivationItem item in items)
+            {
+                Console.WriteLine(
+                    $"  • {item.ContractFormatted372} (NO_CNT={item.ContractNoCnt9}, Demand={item.DemandId}) | {item.CategoryDisplay} | {item.StatusBadge}");
+            }
+
+            Console.Write("\nHave all contracts been manually set to 'Actif' on the Web portal? (y/N): ");
+            if (!string.Equals(Console.ReadLine()?.Trim(), "y", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            Console.Write("Username Mainframe: ");
+            string? usernameInput = Console.ReadLine()?.Trim();
+            string username = string.IsNullOrWhiteSpace(usernameInput) ? Settings.DbConfig.Uid : usernameInput;
+
+            Console.Write("Password Mainframe: ");
+            string password = Console.ReadLine()?.Trim() ?? string.Empty;
+
+            List<PendingBrokerActivationItem> eligibleItems = items
+                .Where(i => !string.Equals(i.LastStatus, "PENDING_ASYNC_LISA_CREATION", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            var batchService = new BatchActivationService(dataService);
+            var resumeResult = await batchService.ResumePendingBrokersAsync(
+                itemsToResume: eligibleItems,
+                targetEnvironment: envSuffix,
+                username: username,
+                password: password,
+                outputDir: Settings.OutputDir,
+                onProgress: Console.WriteLine,
+                token: CancellationToken.None);
+
+            Console.WriteLine("\n==================================================");
+            Console.WriteLine("BROKER PASS 2 RESUME FINISHED!");
+            Console.WriteLine(
+                $"Activated: {resumeResult.successCount} | Missing SCNTT0 after D2: {resumeResult.missingInScnttCount} | Retained in Queue: {resumeResult.retainedInQueueCount} | Already Active: {resumeResult.alreadyActiveCount} | Errors: {resumeResult.errorCount}");
+            Console.WriteLine($"Report saved at: {resumeResult.reportPath}");
+            Console.WriteLine("==================================================");
         }
     }
 }

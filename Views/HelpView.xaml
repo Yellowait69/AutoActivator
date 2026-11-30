@@ -1,47 +1,86 @@
 <UserControl x:Class="AutoActivator.Gui.Views.HelpView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Background="Transparent">
+
+    <UserControl.Resources>
+        <Style x:Key="HelpSectionTitleStyle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="15.5" />
+            <Setter Property="FontWeight" Value="Bold" />
+            <Setter Property="Foreground" Value="#0F172A" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+            <Setter Property="Margin" Value="0,0,0,6" />
+        </Style>
+
+        <Style x:Key="HelpCardStyle" TargetType="Border">
+            <Setter Property="Background" Value="#F8FAFC" />
+            <Setter Property="BorderBrush" Value="#E2E8F0" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="6" />
+            <Setter Property="Padding" Value="14,12" />
+            <Setter Property="Margin" Value="0,0,0,16" />
+        </Style>
+
+        <Style x:Key="HelpBulletTitleStyle" TargetType="TextBlock">
+            <Setter Property="FontWeight" Value="Bold" />
+            <Setter Property="FontSize" Value="12.5" />
+            <Setter Property="Foreground" Value="#0F172A" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+            <Setter Property="Margin" Value="0,0,0,3" />
+        </Style>
+
+        <Style x:Key="HelpBodyTextStyle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Foreground" Value="#475569" />
+            <Setter Property="LineHeight" Value="18" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+        </Style>
+    </UserControl.Resources>
+
     <Grid Margin="4">
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <StackPanel Grid.Row="0" Margin="0,0,0,12">
+        <!-- EN-TÊTE PRINCIPAL -->
+        <StackPanel Grid.Row="0" Margin="0,0,0,10">
             <TextBlock Text="Centre d'Aide &amp; Référentiel Métier / Technique (LISA &amp; ELIA)"
                        TextWrapping="Wrap"
                        FontSize="20"
                        FontWeight="Bold"
-                       Foreground="#0F172A"/>
-            <TextBlock Text="Guide de la logique d'Autocomplete SQL, routage Banque vs Broker, classification Branche 21 vs Branche 23, exécution LVCHAIN, Extraction SQL et Comparaison."
+                       Foreground="#0F172A" />
+            <TextBlock Text="Guide complet des 4 catégories produits (C01 B21/B23 &amp; C05 Sans/Avec Fonds), du flux Broker en 2 passes, de la Pré-analyse SQL, de l'Extraction 9 colonnes et de la Comparaison."
                        TextWrapping="Wrap"
                        FontSize="12.5"
                        Foreground="#64748B"
-                       Margin="0,3,0,0"/>
+                       Margin="0,3,0,0" />
         </StackPanel>
 
+        <!-- BANDEAU DE GARANTIES SYSTÈME -->
         <Border Grid.Row="1"
                 Background="White"
                 CornerRadius="6"
                 Padding="14,10"
                 BorderBrush="#CBD5E1"
                 BorderThickness="1"
-                Margin="0,0,0,12">
+                Margin="0,0,0,10">
             <StackPanel>
-                <TextBlock Text="Garanties de cohérence End-to-End (Contrat / Demand ID / Environnement / Unitaire &amp; Batch)"
+                <TextBlock Text="Garanties d'Architecture End-to-End (D000 &amp; Q000 · Unitaire &amp; Batch Mixte)"
                            TextWrapping="Wrap"
                            FontWeight="Bold"
                            FontSize="13.5"
                            Foreground="#0F172A"
-                           Margin="0,0,0,3"/>
-                <TextBlock Text="Que vous saisissiez un Numéro de Contrat (3-7-2 ou JCL 9 chiffres) ou une Demand ID, en D000 ou Q000, en mode Unitaire ou Batch Excel : l'application exécute exactement le même moteur d'Autocomplete SQL, résout les mêmes paramètres (BUCP, CMDPMT, Prime, Date N, Date N+2, Fonds) et applique les mêmes contrôles métier."
+                           Margin="0,0,0,3" />
+                <TextBlock Text="Quel que soit le mode (Unitaire, Batch Excel/CSV ou Reprise Broker) et l'identifiant saisi (Contrat 3-7-2, NO_CNT 9 chiffres ou Demand ID), AutoActivator applique le même classifieur SQL déterministe, verrouille l'absence de prime sur C05 (0 JCL pré-D0), isole strictement les files D000/Q000 et protège la chaîne VNI/LVDQ par un contrôle immédiat LV.SCNTT0 après LI1J04D2."
                            TextWrapping="Wrap"
                            Foreground="#475569"
-                           FontSize="12"/>
+                           FontSize="12" />
             </StackPanel>
         </Border>
 
+        <!-- ONGLETS THÉMATIQUES -->
         <TabControl x:Name="HelpTabControl"
                     Grid.Row="2"
                     Background="White"
@@ -49,156 +88,256 @@
                     BorderThickness="1">
             <TabControl.Resources>
                 <Style TargetType="TabItem">
-                    <Setter Property="Padding" Value="16,8"/>
-                    <Setter Property="FontSize" Value="13"/>
-                    <Setter Property="FontWeight" Value="SemiBold"/>
-                    <Setter Property="Foreground" Value="#64748B"/>
-                    <Setter Property="Background" Value="#F8FAFC"/>
-                    <Setter Property="BorderBrush" Value="#CBD5E1"/>
-                    <Setter Property="Cursor" Value="Hand"/>
+                    <Setter Property="Padding" Value="15,8" />
+                    <Setter Property="FontSize" Value="12.5" />
+                    <Setter Property="FontWeight" Value="SemiBold" />
+                    <Setter Property="Foreground" Value="#64748B" />
+                    <Setter Property="Background" Value="#F8FAFC" />
+                    <Setter Property="BorderBrush" Value="#CBD5E1" />
+                    <Setter Property="Cursor" Value="Hand" />
                     <Style.Triggers>
                         <Trigger Property="IsSelected" Value="True">
-                            <Setter Property="Background" Value="White"/>
-                            <Setter Property="Foreground" Value="#0F172A"/>
-                            <Setter Property="FontWeight" Value="Bold"/>
-                            <Setter Property="BorderThickness" Value="1,1,1,0"/>
+                            <Setter Property="Background" Value="White" />
+                            <Setter Property="Foreground" Value="#0F172A" />
+                            <Setter Property="FontWeight" Value="Bold" />
+                            <Setter Property="BorderThickness" Value="1,1,1,0" />
                         </Trigger>
                     </Style.Triggers>
                 </Style>
             </TabControl.Resources>
 
-            <!-- TAB 0 : AUTOCOMPLETE, BANQUE/BROKER & BRANCHE 21/23 -->
-            <TabItem Header="1. Activation, Banque/Broker &amp; Branche 21/23">
+            <!-- ======================================================================= -->
+            <!-- TAB 0 : ACTIVATION, 4 CATÉGORIES C01/C05 & PRÉ-ANALYSE SQL              -->
+            <!-- ======================================================================= -->
+            <TabItem Header="1. Activation : Profils C01/C05 &amp; Pré-analyse">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="20">
                     <StackPanel>
-                        <TextBlock Text="1. Logique de l'Autocomplete SQL"
-                                   TextWrapping="Wrap"
-                                   FontSize="16"
-                                   FontWeight="Bold"
-                                   Foreground="#0F172A"
-                                   Margin="0,0,0,6"/>
-                        <TextBlock TextWrapping="Wrap"
-                                   Foreground="#334155"
-                                   FontSize="12.5"
-                                   LineHeight="19"
-                                   Margin="0,0,0,12">
-                            Lors du lancement d'une activation (en mode Unitaire comme en Batch Excel), le moteur interroge automatiquement SQL Server (Q000 : DBMFBDBQ / D000 : DBMFBDBD) pour construire un plan d'activation déterministe en CLASS=I.
+                        <TextBlock Text="1. Les 4 Catégories Produits &amp; Séquences JCL Exactes"
+                                   Style="{StaticResource HelpSectionTitleStyle}" />
+                        <TextBlock Style="{StaticResource HelpBodyTextStyle}" Margin="0,0,0,10">
+                            Avant toute soumission JCL, l'application résout automatiquement le code processus ELIA (C01/C02/C03 vs C05), le code produit et les supports financiers réellement ouverts (TB5UGFF sans date de clôture / TB5UPRF) afin d'appliquer l'une des 4 séquences verrouillées par JclRoutingPolicyService :
                         </TextBlock>
 
-                        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="14" Margin="0,0,0,16">
+                        <Border Style="{StaticResource HelpCardStyle}">
                             <StackPanel>
-                                <TextBlock Text="- Détection bidirectionnelle Contrat / Demand ID :"
-                                           FontWeight="Bold" Foreground="#0F172A" Margin="0,0,0,2"/>
-                                <TextBlock Text="Que vous entriez un contrat externe 12 chiffres (ex. 582-2437921-78), un numéro technique JCL 9 chiffres / NO_CNT (ex. 822437921) ou une Demand ID ELIA, l'application retrouve le triptyque DemandId (FJ1.TB5HDMD), EliaId / UCON (FJ1.TB5HELT &amp; FJ1.TB5UCON), Contrat (IT5UCONLREFEXN) et état LISA (LV000SD0.LV.SCNTT0)."
-                                           TextWrapping="Wrap" Margin="12,0,0,8" FontSize="12" Foreground="#475569"/>
+                                <TextBlock Text="• C01 B21 (C01 / C02 / C03 — Branche 21 sans fonds actifs) :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" />
+                                <TextBlock Text="Séquence : ADDPRCT -> LVPP06U -> LVPG22U -> LI1J04D0 (LI1J04D1) -> LI1J04D2 (LI1J04D3) -> Contrôle LV.SCNTT0 (État 4). Aucun traitement VNI ni chaîne LVDQ."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,10" />
 
-                                <TextBlock Text="- Déduction mathématique NO_CNT (9 chiffres) :"
-                                           FontWeight="Bold" Foreground="#0F172A" Margin="0,0,0,2"/>
-                                <TextBlock Text="À partir du contrat 3-7-2 (12 chiffres), l'application extrait directement les 9 chiffres centraux (positions 2 à 10) correspondant au NO_CNT LISA et aux variables CNTBEG / CNTEND."
-                                           TextWrapping="Wrap" Margin="12,0,0,8" FontSize="12" Foreground="#475569"/>
+                                <TextBlock Text="• C01 B23 (C01 / C02 / C03 — Branche 23 avec fonds actifs ouverts) :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" />
+                                <TextBlock Text="Séquence : ADDPRCT -> LVPP06U -> LVPG22U -> LI1J04D0 -> LI1J04D2 -> [Garde-fou immédiat LV.SCNTT0 = 4] -> SQL VNI (GFCRT0 / GFEVT0 Date N à N+2) -> LVDQFG03 (Date N, état 2) -> LVDQFG01 (Date N+2, état 4) + LVD1PE01 (si coché)."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,10" />
 
-                                <TextBlock Text="- Mode Skip Prime (Rejeu IMS &amp; LVDQ) :"
-                                           FontWeight="Bold" Foreground="#0F172A" Margin="0,0,0,2"/>
-                                <TextBlock Text="En cliquant sur Skip Prime (Unitaire ou Batch), les étapes de facturation/prime (ADDPRCT, LVPP06U, LVPG22U) sont ignorées et les jobs restants (LI1J04D0, LI1J04D2 ainsi que SQL VNI et LVDQFG03/LVDQFG01 en Branche 23) sont effectivement rejoués même si le contrat est déjà présent à l'état 4 dans LV.SCNTT0."
-                                           TextWrapping="Wrap" Margin="12,0,0,0" FontSize="12" Foreground="#475569"/>
+                                <TextBlock Text="• C05 Sans Fonds (Processus direct C05 — 0 support financier actif) :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" Foreground="#0E7490" />
+                                <TextBlock Text="RÈGLE STRICTE D'ABSENCE DE PRIME : 0 JCL avant LI1J04D0 (ADDPRCT, LVPP06U et LVPG22U sont strictement interdits, même si cochés manuellement). Séquence unique : LI1J04D0 -> LI1J04D2 -> Contrôle LV.SCNTT0 (État 4)."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,10" />
+
+                                <TextBlock Text="• C05 Avec Fonds (Processus direct C05 — au moins 1 support financier ouvert) :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" Foreground="#6D28D9" />
+                                <TextBlock Text="RÈGLE STRICTE D'ABSENCE DE PRIME : 0 JCL avant LI1J04D0. Séquence : LI1J04D0 -> LI1J04D2 -> [Garde-fou immédiat LV.SCNTT0 = 4] -> SQL VNI -> LVDQFG03 -> LVDQFG01 (+ LVD1PE01 optionnel). Si aucun code fonds ne peut être résolu en SQL, le workflow s'arrête proprement avant LVDQ."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,0" />
                             </StackPanel>
                         </Border>
 
-                        <TextBlock Text="2. Routage Banque vs Broker (BUCP &amp; CMDPMT)"
-                                   TextWrapping="Wrap"
-                                   FontSize="16"
-                                   FontWeight="Bold"
-                                   Foreground="#0F172A"
-                                   Margin="0,0,0,6"/>
-                        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="14" Margin="0,0,0,16">
+                        <TextBlock Text="2. Séparation Stricte Canal (Banque vs Broker) &amp; Routage BUCP / CMDPMT"
+                                   Style="{StaticResource HelpSectionTitleStyle}" />
+                        <Border Style="{StaticResource HelpCardStyle}">
                             <StackPanel>
-                                <TextBlock Text="CANAL BANQUE (BANK)"
-                                           FontWeight="Bold" FontSize="13" Foreground="#0F172A" Margin="0,0,0,3"/>
-                                <TextBlock Text="- Codes Canal ELIA (IT5HDMDCCDI) : 01, 02, 04, 05, 13, 18, 22, 23, 24 -> BUCP = 00382 | CMDPMT = 8 (ou variante P48LV : 00182 / 8)."
-                                           TextWrapping="Wrap" Foreground="#475569" Margin="10,0,0,10" FontSize="12"/>
+                                <TextBlock Text="• Canal BANQUE (Exécution continue 1 passe) :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" Foreground="#1E40AF" />
+                                <TextBlock Text="Codes Canal ELIA (IT5HDMDCCDI) : 01, 02, 04, 05, 13, 18, 22, 23, 24 -> BUCP = 00382 | CMDPMT = 8 (ou P48LV : 00182 / 8). Le contrat s'exécute intégralement de bout en bout sans pause."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,10" />
 
-                                <TextBlock Text="CANAL BROKER NEW GENERATION / 2P (BROKER_NEW_GEN)"
-                                           FontWeight="Bold" FontSize="13" Foreground="#0F172A" Margin="0,0,0,3"/>
-                                <TextBlock Text="- Codes Canal ELIA (IT5HDMDCCDI) : 03, 06, 07, 08, 09, 10, 11, 12, 14, 15, 16, 17, 19, 20, 21 -> BUCP = 80819 | CMDPMT = H."
-                                           TextWrapping="Wrap" Foreground="#475569" Margin="10,0,0,10" FontSize="12"/>
-
-                                <TextBlock Text="CANAL BROKER CLASSIQUE (BROKER_LEGACY)"
-                                           FontWeight="Bold" FontSize="13" Foreground="#0F172A" Margin="0,0,0,3"/>
-                                <TextBlock Text="- AGF+ / AG Target+ : BUCP = 49797 | CMDPMT = X.  AG Invest+ : BUCP = 49797 | CMDPMT = H."
-                                           TextWrapping="Wrap" Foreground="#475569" Margin="10,0,0,0" FontSize="12"/>
+                                <TextBlock Text="• Canal BROKER (Exécution scindée en 2 passes avec pause avant LI1J04D0) :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" Foreground="#B45309" />
+                                <TextBlock Text="Codes Canal ELIA : 03, 06 à 12, 14 à 17, 19 à 21 -> Broker New Gen (BUCP = 80819 | CMDPMT = H) ou Broker Classique (49797 / X ou H). En Passe 1, tout contrat Broker s'arrête automatiquement juste avant LI1J04D0 et rejoint le panneau ambre « File d'attente de reprise Broker » (voir l'onglet 2 pour le détail complet des 2 passes)."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,0" />
                             </StackPanel>
                         </Border>
 
-                        <TextBlock Text="3. Pipeline Unifié Branche 21 &amp; Branche 23"
-                                   TextWrapping="Wrap"
-                                   FontSize="16"
-                                   FontWeight="Bold"
-                                   Foreground="#0F172A"
-                                   Margin="0,0,0,6"/>
-                        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="14">
+                        <TextBlock Text="3. Auto-complétion Unitaire, « Pré-analyser Lot (SQL) » &amp; Filtres Rapides"
+                                   Style="{StaticResource HelpSectionTitleStyle}" />
+                        <Border Style="{StaticResource HelpCardStyle}" Margin="0">
                             <StackPanel>
-                                <TextBlock Text="- Socle commun (B21 &amp; B23) : ADDPRCT -> LVPP06U -> LVPG22U -> LI1J04D0 (LI1J04D1) -> LI1J04D2 (LI1J04D3) -> Contrôle final LV.SCNTT0."
-                                           TextWrapping="Wrap" Foreground="#334155" Margin="0,0,0,6" FontSize="12"/>
-                                <TextBlock Text="- Extension exclusive Branche 23 : Préparation SQL VNI (LV000GD0.LV.GFCRT0 / GFEVT0 de Date N à Date N+2) -> LVDQFG03 (Date N, mouvement état 2) -> LVDQFG01 (Date N+2, consolidation état 4) -> LVD1PE01 (optionnel)."
-                                           TextWrapping="Wrap" Foreground="#334155" FontSize="12"/>
+                                <TextBlock Text="• Auto-complétion Unitaire Temps Réel (Debounce 350 ms) :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" />
+                                <TextBlock Text="Dès la saisie d'un Contrat (3-7-2 ou 9 chiffres) ou d'un Demand ID, un bandeau affiche instantanément le Canal, la Catégorie C01/C05, les fonds actifs, la prime, la Date N et la séquence JCL prévue. Si le contrat est déjà à l'état 4 dans LV.SCNTT0, le bouton « Activer » est verrouillé automatiquement (seul Skip Prime reste accessible en mode avancé)."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,10" />
+
+                                <TextBlock Text="• Bouton « Pré-analyser Lot (SQL) » &amp; Ordonnancement Batch Mixte :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" />
+                                <TextBlock Text="Analyse en lecture seule tout le fichier Excel/CSV sans soumettre aucun JCL, remplit le DataGrid à 9 colonnes et met l'analyse en cache. Au clic sur « Lancer Batch », l'orchestrateur traite en priorité : (1) C05 Broker (mise en file instantanée, 0s Mainframe), (2) C01 Broker (jobs pré-D0 prioritaires pour libérer au plus tôt la validation Web), puis (3) Banque (exécution continue)."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,10" />
+
+                                <TextBlock Text="• Grille 9 Colonnes Sans Doublon (Upsert UI) &amp; 5 Pastilles de Filtrage :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" />
+                                <TextBlock Text="Chaque ligne est mise à jour sur place (Pré-analyse -> Passe 1 -> Reprise Broker Passe 2) sans jamais dupliquer l'entrée. Utilisez les pastilles cliquables (« Tous », « En cours / Prêts », « À activer Web — Broker », « Terminés / Actifs », « En erreur ») pour filtrer la grille en 1 clic."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,0" />
                             </StackPanel>
                         </Border>
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>
 
-            <!-- TAB 1 : EXTRACTION SQL -->
-            <TabItem Header="2. Extraction SQL (LISA &amp; ELIA)">
+            <!-- ======================================================================= -->
+            <!-- TAB 1 : EXTRACTION SQL 9 COLONNES & PASSERELLE ANTI-DOUBLON             -->
+            <!-- ======================================================================= -->
+            <TabItem Header="2. Extraction SQL &amp; Passerelle Activation">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="20">
                     <StackPanel>
-                        <TextBlock Text="Extraction SQL Parallèle Multi-Tables (32 tables LISA &amp; 24 tables ELIA)"
-                                   TextWrapping="Wrap"
-                                   FontSize="16"
-                                   FontWeight="Bold"
-                                   Foreground="#0F172A"
-                                   Margin="0,0,0,6"/>
-                        <TextBlock TextWrapping="Wrap"
-                                   Foreground="#334155"
-                                   FontSize="12.5"
-                                   LineHeight="19"
-                                   Margin="0,0,0,14">
-                            Extrait en parallèle les 32 tables LISA et 24 tables ELIA / Demand d'un contrat unitaire ou d'un fichier Batch Excel/CSV lu directement en mémoire, en conservant le numéro exact de ligne Excel (tri croissant garanti).
+                        <TextBlock Text="1. DataGrid d'Extraction à 9 Colonnes Denses &amp; Tri Excel Croissant"
+                                   Style="{StaticResource HelpSectionTitleStyle}" />
+                        <TextBlock Style="{StaticResource HelpBodyTextStyle}" Margin="0,0,0,10">
+                            L'Extraction SQL interroge en parallèle les 32 tables LISA et les 24 tables ELIA / Demand d'un contrat unitaire ou d'un lot Excel/CSV, tout en générant les dumps CSV complets destinés au module de Comparaison.
                         </TextBlock>
-                        <Border Background="#F8FAFC" CornerRadius="6" Padding="14" BorderBrush="#E2E8F0" BorderThickness="1">
+
+                        <Border Style="{StaticResource HelpCardStyle}">
                             <StackPanel>
-                                <TextBlock Text="- Double-cliquez sur une ligne pour consulter le rapport complet et l'aperçu des tables SQL extraites."
-                                           TextWrapping="Wrap" Foreground="#334155" Margin="0,0,0,6" FontSize="12"/>
-                                <TextBlock Text="- Utilisez le menu contextuel pour envoyer directement un contrat vers l'Activation ou ouvrir le fichier CSV généré."
-                                           TextWrapping="Wrap" Foreground="#334155" FontSize="12"/>
+                                <TextBlock Text="• Tri numérique Excel par défaut &amp; Regroupement optionnel :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" />
+                                <TextBlock Text="Les résultats sont triés par défaut dans l'ordre numérique croissant exact des lignes Excel (#1, #2, #3... via RowSortOrder) sans regroupement forcé. Cochez « Grouper par Produit LISA » dans la barre d'outils uniquement lorsque vous souhaitez regrouper visuellement par C_PROP."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,10" />
+
+                                <TextBlock Text="• Colonne adaptative « Fonds / Taux » &amp; Affichage C05 :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" />
+                                <TextBlock Text="Sur un contrat C01 B23 ou C05 Avec Fonds, la colonne 8 affiche les codes fonds actifs, l'état du mouvement LISA et la dernière VNI GFCRT0. Sur un contrat C01 B21 ou C05 Sans Fonds, elle affiche le taux garanti principal (Client / Tarifaire) avec l'intégralité des périodes FJ1.TB5LGDR en infobulle. La prime brute affiche « — » sur les contrats C05 sans prime."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,0" />
+                            </StackPanel>
+                        </Border>
+
+                        <TextBlock Text="2. Les 4 États Diagnostiques LISA / ELIA"
+                                   Style="{StaticResource HelpSectionTitleStyle}" />
+                        <Border Style="{StaticResource HelpCardStyle}">
+                            <StackPanel>
+                                <TextBlock Text="• ACTIF LISA :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" Foreground="#15803D" />
+                                <TextBlock Text="Contrat présent à l'état 4 dans LV.SCNTT0 (ou présent avec indication explicite « LISA (ÉTAT X) » si C_ETAT_CNT diffère de 4)."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,8" />
+
+                                <TextBlock Text="• PRÊT (ELIA SEUL) :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" Foreground="#0369A1" />
+                                <TextBlock Text="Contrat trouvé dans ELIA, absent de LV.SCNTT0 et sans aucune trace de facturation pré-D0 : prêt pour une activation complète de Passe 1."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,8" />
+
+                                <TextBlock Text="• BROKER PRÉ-D0 :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" Foreground="#B45309" />
+                                <TextBlock Text="Contrat Broker absent de LV.SCNTT0, mais déjà présent dans les tables de prime LISA pré-D0 (LV.PRCTT0 / PECHT0 / PRIST0 pour un C01) OU enregistré dans la file Broker locale de l'environnement (y compris C05 Broker en pause sans prime). Ne doit JAMAIS repasser par ADDPRCT !"
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,8" />
+
+                                <TextBlock Text="• INTROUVABLE :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" Foreground="#DC2626" />
+                                <TextBlock Text="Contrat / Demand ID introuvable dans ELIA et LISA sur l'environnement sélectionné, ou erreur SQL."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,0" />
+                            </StackPanel>
+                        </Border>
+
+                        <TextBlock Text="3. Passerelle Sécurisée « Envoyer les Non-Actifs vers Activation »"
+                                   Style="{StaticResource HelpSectionTitleStyle}" />
+                        <Border Style="{StaticResource HelpCardStyle}" Margin="0">
+                            <StackPanel>
+                                <TextBlock Text="• Sécurité Anti-Doublon de Prime (ELIA SEUL vs BROKER PRÉ-D0) :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" Foreground="#0F766E" />
+                                <TextBlock Text="En un clic sur « Envoyer les Non-Actifs vers Activation », l'application bascule sur l'onglet Activation avec le même environnement (D000 ou Q000) : (1) seuls les contrats PRÊT (ELIA SEUL) sont écrits dans le fichier Batch de Passe 1 ; (2) tous les contrats BROKER PRÉ-D0 sont automatiquement synchronisés dans la File de Reprise Broker (reprise directe à LI1J04D0) et exclus du lot Passe 1 afin qu'ADDPRCT ne soit jamais relancé en doublon."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,0" />
                             </StackPanel>
                         </Border>
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>
 
-            <!-- TAB 2 : COMPARAISON NON-REGRESSION -->
+            <!-- ======================================================================= -->
+            <!-- TAB 2 : COMPARAISON CÔTE À CÔTE & DIFFÉRENCES IGNORÉES                  -->
+            <!-- ======================================================================= -->
             <TabItem Header="3. Comparaison &amp; Différences ignorées">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="20">
                     <StackPanel>
-                        <TextBlock Text="Comparaison Côte à Côte SOURCE vs TARGET"
-                                   TextWrapping="Wrap"
-                                   FontSize="16"
-                                   FontWeight="Bold"
-                                   Foreground="#0F172A"
-                                   Margin="0,0,0,6"/>
-                        <TextBlock TextWrapping="Wrap"
-                                   Foreground="#334155"
-                                   FontSize="12.5"
-                                   LineHeight="19"
-                                   Margin="0,0,0,14">
-                            La vue Comparaison affiche à gauche la liste des tables SQL (filtrée par défaut sur les tables en écart) et à droite le détail côte à côte des valeurs SOURCE et TARGET, avec mise en évidence en rouge uniquement sur les différences actives.
+                        <TextBlock Text="Comparaison de Non-Régression SOURCE (Baseline) vs TARGET (Snapshot)"
+                                   Style="{StaticResource HelpSectionTitleStyle}" />
+                        <TextBlock Style="{StaticResource HelpBodyTextStyle}" Margin="0,0,0,12">
+                            Le module Comparaison confronte table par table et colonne par colonne deux fichiers CSV issus de l'Extraction SQL (compatibles 100 % avec tous les profils C01 et C05).
                         </TextBlock>
-                        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="14">
+
+                        <Border Style="{StaticResource HelpCardStyle}" Margin="0">
                             <StackPanel>
-                                <TextBlock Text="- Lignes / tables absentes ou ajoutées : résumées en une seule ligne synthétique par enregistrement avec sa clé métier."
-                                           TextWrapping="Wrap" Foreground="#334155" Margin="0,0,0,6" FontSize="12"/>
-                                <TextBlock Text="- Onglet Différences ignorées : répertorie tous les écarts filtrés par les règles d'exclusion (spécifiques table, globales, audit) avec un impact strictement nul (0 %) sur le score et le statut OK/KO."
-                                           TextWrapping="Wrap" Foreground="#334155" FontSize="12"/>
+                                <TextBlock Text="• Vue scindée Tables / Détail Côte à Côte :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" />
+                                <TextBlock Text="À gauche, la liste des tables SQL est filtrée par défaut sur les tables présentant au moins un écart actif ; à droite, les valeurs SOURCE et TARGET sont mises en regard avec surlignage rouge exclusivement sur les écarts métier."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,10" />
+
+                                <TextBlock Text="• Synthèse des enregistrements absents ou ajoutés :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" />
+                                <TextBlock Text="Les lignes ou tables entières absentes d'un côté sont condensées en une ligne synthétique claire identifiée par leur clé métier."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,10" />
+
+                                <TextBlock Text="• Onglet « Différences ignorées » :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" />
+                                <TextBlock Text="Trace en toute transparence les colonnes techniques exclues (horodatages d'audit, séquences techniques, règles spécifiques par table) avec un impact nul (0 %) sur le score global et le verdict OK/KO."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,0" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- ======================================================================= -->
+            <!-- TAB 3 : FLUX BROKER EN 2 PASSES, GARDE-FOU SCNTT0 & PERSISTANCE         -->
+            <!-- ======================================================================= -->
+            <TabItem Header="4. Flux Broker (2 Passes) &amp; Garde-fous">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="20">
+                    <StackPanel>
+                        <TextBlock Text="1. Déroulement Opérationnel du Flux Broker en 2 Passes"
+                                   Style="{StaticResource HelpSectionTitleStyle}" />
+                        <Border Style="{StaticResource HelpCardStyle}">
+                            <StackPanel>
+                                <TextBlock Text="Étape 1 — Passe 1 automatique (Arrêt avant LI1J04D0) :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" Foreground="#B45309" />
+                                <TextBlock Text="• Contrat C01 / C02 / C03 Broker : exécute ADDPRCT -> LVPP06U -> LVPG22U, puis se met automatiquement en pause (statut PAUSE WEB BROKER).&#x0a;• Contrat C05 Broker (Sans ou Avec Fonds) : 0 JCL pré-D0, mise en pause immédiate avant LI1J04D0."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,10" />
+
+                                <TextBlock Text="Étape 2 — Copie 1 clic &amp; Validation sur la Page Web Externe :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" />
+                                <TextBlock Text="Dans le panneau ambre « File d'attente de reprise Broker » en haut de l'onglet Activation, cliquez sur « Copier tous les N° (1/ligne) » (ou « Copier (;) » / bouton « Copier » individuel), puis passez manuellement ces contrats au statut « Actif » sur l'outil Web externe."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,10" />
+
+                                <TextBlock Text="Étape 3 — Passe 2 (« Relancer les contrats Broker cochés (depuis D0) ») :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" Foreground="#15803D" />
+                                <TextBlock Text="Cliquez sur « Relancer les contrats Broker cochés (depuis D0) » (ou sur le bouton « Relancer D0 » d'une ligne). L'orchestrateur reprend strictement à LI1J04D0 -> LI1J04D2, vérifie LV.SCNTT0, puis enchaîne automatiquement SQL VNI -> LVDQFG03 -> LVDQFG01 uniquement pour les profils Avec Fonds (C01 B23 et C05 Avec Fonds)."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,0" />
+                            </StackPanel>
+                        </Border>
+
+                        <TextBlock Text="2. Garde-fou LV.SCNTT0 Post-D2 &amp; Rétention Intelligente de la File"
+                                   Style="{StaticResource HelpSectionTitleStyle}" />
+                        <Border Style="{StaticResource HelpCardStyle}">
+                            <StackPanel>
+                                <TextBlock Text="• Alerte « ABSENT SCNTT0 APRÈS D2 » (Oubli d'activation Web) :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" Foreground="#B91C1C" />
+                                <TextBlock Text="Si la reprise est lancée alors que le contrat n'a pas encore été activé sur le Web, LI1J04D0 et LI1J04D2 peuvent se terminer à RC=0000 sans créer/activer le contrat dans LV.SCNTT0. Le garde-fou interroge LV.SCNTT0 immédiatement après LI1J04D2 : si le contrat est absent (ou non à l'état 4), le workflow s'arrête net AVANT de toucher aux VNI ou de soumettre LVDQFG03/LVDQFG01, et conserve le contrat coché dans la file Broker avec l'alerte « ABSENT SCNTT0 APRÈS D2 » pour permettre une relance en 1 clic après validation Web."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,10" />
+
+                                <TextBlock Text="• Sécurité « D2 EXÉCUTÉ — ASYNC LISA » (Case décochée par défaut) :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" Foreground="#6D28D9" />
+                                <TextBlock Text="Si LI1J04D2 s'est terminé mais qu'une synchronisation LISA asynchrone est en attente, le contrat reste visible dans la file par précaution mais sa case est décochée par défaut afin d'éviter tout rejeu accidentel de D0/D2 lors d'un lot ultérieur."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,0" />
+                            </StackPanel>
+                        </Border>
+
+                        <TextBlock Text="3. Persistance Atomique &amp; Isolation Stricte par Environnement (D000 vs Q000)"
+                                   Style="{StaticResource HelpSectionTitleStyle}" />
+                        <Border Style="{StaticResource HelpCardStyle}" Margin="0">
+                            <StackPanel>
+                                <TextBlock Text="• Sauvegarde locale résistante au redémarrage :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" />
+                                <TextBlock Text="La file d'attente Broker est persistée de manière atomique et thread-safe dans data/state/pending_broker_queue.json (écriture .tmp + remplacement atomique, zéro doublon par clé Environnement + NO_CNT). Vous pouvez fermer AutoActivator pendant la validation Web et reprendre la Passe 2 plus tard sans perdre aucun contexte."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,10" />
+
+                                <TextBlock Text="• Isolation D000 / Q000 :"
+                                           Style="{StaticResource HelpBulletTitleStyle}" />
+                                <TextBlock Text="Le panneau et les relances filtrent strictement les contrats de l'environnement actif (D000 ou Q000), empêchant toute soumission croisée accidentelle. Si des contrats Broker patientent sur l'autre environnement, un bandeau informatif dédié propose d'y basculer en 1 clic."
+                                           Style="{StaticResource HelpBodyTextStyle}" Margin="12,0,0,0" />
                             </StackPanel>
                         </Border>
                     </StackPanel>

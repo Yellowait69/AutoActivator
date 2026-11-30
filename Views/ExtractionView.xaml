@@ -4,16 +4,17 @@
              Background="Transparent">
 
     <UserControl.Resources>
+        <BooleanToVisibilityConverter x:Key="BoolToVis" />
+
         <SolidColorBrush x:Key="TextPrimary" Color="#0F172A" />
         <SolidColorBrush x:Key="TextSecondary" Color="#64748B" />
         <SolidColorBrush x:Key="BorderDefault" Color="#CBD5E1" />
         <SolidColorBrush x:Key="SurfaceMuted" Color="#F8FAFC" />
-        <SolidColorBrush x:Key="DangerRed" Color="#DC2626" />
 
         <Style x:Key="CardStyle" TargetType="Border">
             <Setter Property="Background" Value="White" />
             <Setter Property="CornerRadius" Value="8" />
-            <Setter Property="Padding" Value="16,12" />
+            <Setter Property="Padding" Value="16,11" />
             <Setter Property="BorderBrush" Value="#E2E8F0" />
             <Setter Property="BorderThickness" Value="1" />
         </Style>
@@ -42,6 +43,7 @@
             <Setter Property="VerticalContentAlignment" Value="Center" />
         </Style>
 
+        <!-- Bouton secondaire sobre unifié -->
         <Style x:Key="NeutralButtonStyle" TargetType="Button">
             <Setter Property="Background" Value="White" />
             <Setter Property="Foreground" Value="#334155" />
@@ -77,6 +79,178 @@
                 </Setter.Value>
             </Setter>
         </Style>
+
+        <!-- Bouton passerelle sécurisée vers Activation -->
+        <Style x:Key="BridgeActionButtonStyle" TargetType="Button">
+            <Setter Property="Background" Value="#0F766E" />
+            <Setter Property="Foreground" Value="White" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="12,5" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="FontWeight" Value="Bold" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="5"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#115E59" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Background" Value="#E2E8F0" />
+                                <Setter Property="Foreground" Value="#94A3B8" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Petit bouton discret intégré aux lignes (Copier) -->
+        <Style x:Key="InlineRowButtonStyle" TargetType="Button">
+            <Setter Property="Background" Value="#F8FAFC" />
+            <Setter Property="Foreground" Value="#475569" />
+            <Setter Property="BorderBrush" Value="#CBD5E1" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="5,1" />
+            <Setter Property="FontSize" Value="10.5" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="4"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#E2E8F0" />
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#94A3B8" />
+                                <Setter Property="Foreground" Value="#0F172A" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.45" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Pastille de filtrage rapide cliquable au-dessus du DataGrid -->
+        <Style x:Key="FilterPillRadioStyle" TargetType="RadioButton">
+            <Setter Property="Background" Value="#F8FAFC" />
+            <Setter Property="Foreground" Value="#475569" />
+            <Setter Property="BorderBrush" Value="#E2E8F0" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="10,4" />
+            <Setter Property="Margin" Value="0,0,6,0" />
+            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="PillBorder"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="13"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="PillBorder" Property="Background" Value="#EFF6FF" />
+                                <Setter TargetName="PillBorder" Property="BorderBrush" Value="#BFDBFE" />
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="PillBorder" Property="Background" Value="#2563EB" />
+                                <Setter TargetName="PillBorder" Property="BorderBrush" Value="#1D4ED8" />
+                                <Setter Property="Foreground" Value="White" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Style d'en-tête des colonnes DataGrid -->
+        <Style x:Key="ModernDataGridHeaderStyle" TargetType="DataGridColumnHeader">
+            <Setter Property="Background" Value="#F8FAFC" />
+            <Setter Property="Foreground" Value="#334155" />
+            <Setter Property="FontWeight" Value="Bold" />
+            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="Padding" Value="8,7" />
+            <Setter Property="BorderBrush" Value="#E2E8F0" />
+            <Setter Property="BorderThickness" Value="0,0,1,1" />
+            <Setter Property="HorizontalContentAlignment" Value="Left" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+        </Style>
+
+        <!-- Style de cellule DataGrid sans bordure parasite au focus -->
+        <Style x:Key="ModernDataGridCellStyle" TargetType="DataGridCell">
+            <Setter Property="Padding" Value="7,4" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="DataGridCell">
+                        <Border Background="{TemplateBinding Background}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter VerticalAlignment="Center" SnapsToDevicePixels="True" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsSelected" Value="True">
+                    <Setter Property="Background" Value="Transparent" />
+                    <Setter Property="Foreground" Value="#0F172A" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- En-tête de groupe optionnel par Produit LISA (uniquement lorsque la case est cochée) -->
+        <DataTemplate x:Key="ProductGroupHeaderTemplate">
+            <Border Background="#EFF6FF"
+                    BorderBrush="#BFDBFE"
+                    BorderThickness="0,1,0,1"
+                    Padding="10,5"
+                    Margin="0,3,0,1">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="Produit LISA (C_PROP) : "
+                               Foreground="#475569"
+                               FontSize="11.5"
+                               FontWeight="SemiBold" />
+                    <TextBlock Text="{Binding Name}"
+                               FontFamily="Consolas"
+                               Foreground="#1D4ED8"
+                               FontSize="12"
+                               FontWeight="Bold" />
+                    <TextBlock Text="  ·  " Foreground="#94A3B8" />
+                    <TextBlock Text="{Binding ItemCount}"
+                               FontWeight="Bold"
+                               FontSize="11.5"
+                               Foreground="#0F172A" />
+                    <TextBlock Text=" contrat(s)"
+                               FontSize="11.5"
+                               Foreground="#64748B" />
+                </StackPanel>
+            </Border>
+        </DataTemplate>
     </UserControl.Resources>
 
     <Grid Margin="2">
@@ -86,43 +260,61 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <!-- EN-TÊTE SOBRE -->
+        <!-- ======================================================================= -->
+        <!-- 0. BARRE D'EN-TÊTE                                                      -->
+        <!-- ======================================================================= -->
         <Grid Grid.Row="0" Margin="0,0,0,8">
-            <TextBlock Text="Extraction Contrats"
-                       FontSize="19"
-                       FontWeight="Bold"
-                       Foreground="{StaticResource TextPrimary}"
-                       VerticalAlignment="Center" />
-
-            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <TextBlock Text="Extraction Contrats"
+                           FontSize="19"
+                           FontWeight="Bold"
+                           Foreground="{StaticResource TextPrimary}"
+                           VerticalAlignment="Center" />
+                <TextBlock Text="  ·  Diagnostic SQL LISA / ELIA, fonds VNI, taux garantis et détection Broker Pré-D0"
+                           FontSize="12"
+                           Foreground="{StaticResource TextSecondary}"
+                           VerticalAlignment="Center" />
+            </StackPanel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                 <Button x:Name="BtnCompareLatest"
                         Content="Comparer dernier CSV"
                         Click="BtnCompareLatestExt_Click"
                         Style="{StaticResource NeutralButtonStyle}"
                         Margin="0,0,6,0"
-                        ToolTip="Envoyer la dernière extraction CSV vers le module de Comparaison" />
+                        ToolTip="Ouvrir le dernier dump SQL extrait dans le module de Comparaison" />
                 <Button x:Name="BtnAddBaselineExt"
                         Content="Ajouter aux Baselines"
                         Click="BtnAddBaseline_Click"
-                        Style="{StaticResource NeutralButtonStyle}" />
+                        Style="{StaticResource NeutralButtonStyle}"
+                        Margin="0,0,6,0"
+                        ToolTip="Copier le dernier fichier CSV extrait dans le référentiel Baseline" />
+                <Button Content="?"
+                        Width="28"
+                        Height="28"
+                        Padding="0"
+                        Click="BtnHelp_Click"
+                        Style="{StaticResource NeutralButtonStyle}"
+                        ToolTip="Ouvrir l'aide sur l'Extraction SQL" />
             </StackPanel>
         </Grid>
 
-        <!-- CARTE CONFIGURATION & EXÉCUTION (SOBRE, BOUTONS ALIGNÉS PAR LIGNE) -->
-        <Border Grid.Row="1"
-                Style="{StaticResource CardStyle}"
-                Margin="0,0,0,10">
+        <!-- ======================================================================= -->
+        <!-- 1. CARTE DE CONFIGURATION ET EXÉCUTION (UNITAIRE & BATCH)               -->
+        <!-- ======================================================================= -->
+        <Border Grid.Row="1" Style="{StaticResource CardStyle}" Margin="0,0,0,8">
             <StackPanel>
-                <!-- LIGNE 1 : CONFIGURATION RAPIDE -->
                 <Grid Margin="0,0,0,8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="12" />
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
-
                     <StackPanel Grid.Column="0">
-                        <TextBlock Text="Environnement :" Style="{StaticResource FieldLabelStyle}" />
+                        <TextBlock Text="Environnement cible :" Style="{StaticResource FieldLabelStyle}" />
                         <ComboBox x:Name="CmbExtEnv"
                                   Style="{StaticResource InputComboBoxStyle}"
                                   SelectedIndex="0"
@@ -131,54 +323,52 @@
                             <ComboBoxItem Content="Q000 - Qualification (IM7C)" Tag="Q" />
                         </ComboBox>
                     </StackPanel>
-
                     <StackPanel Grid.Column="2">
-                        <TextBlock Text="Process (fichier QC par défaut) :" Style="{StaticResource FieldLabelStyle}" />
+                        <TextBlock Text="Processus (fichier Excel QC par défaut) :" Style="{StaticResource FieldLabelStyle}" />
                         <ComboBox x:Name="CmbExtChannel"
                                   Style="{StaticResource InputComboBoxStyle}"
                                   SelectedIndex="0"
                                   SelectionChanged="CmbExtChannel_SelectionChanged">
-                            <ComboBoxItem Content="C01 - Standard Life / UL" Tag="C01" />
+                            <ComboBoxItem Content="C01 - Standard Life / UL (B21 &amp; B23)" Tag="C01" />
                             <ComboBoxItem Content="C02 - Bank Standard" Tag="C02" />
                             <ComboBoxItem Content="C03 - Classic / Pension" Tag="C03" />
-                            <ComboBoxItem Content="C05 - Direct IMS / No Billing" Tag="C05" />
+                            <ComboBoxItem Content="C05 - Direct IMS / Sans ou Avec Fonds" Tag="C05" />
                         </ComboBox>
                     </StackPanel>
                 </Grid>
 
-                <!-- LIGNE UNITAIRE : SAISIE + BOUTON ALIGNÉ -->
+                <!-- Saisie Unitaire -->
                 <Grid Margin="0,0,0,7">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="145" />
+                        <ColumnDefinition Width="148" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0"
-                               Text="Contrat / Demand ID :"
+                    <TextBlock Text="Contrat / Demand ID :"
                                FontWeight="SemiBold"
                                FontSize="12.5"
-                               Foreground="#0F172A"
+                               Foreground="#334155"
                                VerticalAlignment="Center" />
                     <TextBox x:Name="TxtExtContract"
                              Grid.Column="1"
                              Style="{StaticResource InputTextBoxStyle}"
-                             FontWeight="SemiBold"
-                             Margin="0,0,6,0"
+                             FontFamily="Consolas"
+                             Margin="0,0,8,0"
                              TextChanged="TxtExtContract_TextChanged"
                              KeyDown="TxtExtContract_KeyDown"
-                             ToolTip="Numéro de Contrat (582-...) ou Demand ID ELIA" />
+                             ToolTip="Saisir un N° de Contrat (ex: 182-2728195-31 ou 9 chiffres) ou un Demand ID ELIA" />
                     <Button x:Name="BtnRunSingle"
                             Grid.Column="2"
                             Content="Extraire"
                             Click="BtnRunSingle_Click"
                             Style="{DynamicResource ActionButtonStyle}"
-                            Width="135" />
+                            Width="138" />
                 </Grid>
 
-                <!-- LIGNE BATCH : FICHIER EXCEL + ACCÈS DIRECT + BOUTON BATCH -->
+                <!-- Saisie Batch Excel / CSV -->
                 <Grid Margin="0,0,0,8">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="145" />
+                        <ColumnDefinition Width="148" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
@@ -187,31 +377,27 @@
                         <ColumnDefinition Width="10" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0"
-                               Text="Fichier Batch Excel :"
+                    <TextBlock Text="Fichier Batch Excel :"
                                FontWeight="SemiBold"
                                FontSize="12.5"
-                               Foreground="#0F172A"
+                               Foreground="#334155"
                                VerticalAlignment="Center" />
                     <TextBox x:Name="TxtBatchExtCsv"
                              Grid.Column="1"
                              Style="{StaticResource InputTextBoxStyle}"
                              Background="#F8FAFC"
-                             Margin="0,0,6,0"
-                             ToolTip="Chemin du fichier Excel (.xls/.xlsx) ou CSV d'entrée Batch" />
+                             Margin="0,0,6,0" />
                     <Button x:Name="BtnOpenBatchExtExcel"
                             Grid.Column="2"
                             Content="Ouvrir"
                             Style="{StaticResource NeutralButtonStyle}"
                             Margin="0,0,4,0"
-                            ToolTip="Ouvrir directement le fichier Excel / CSV d'entrée sélectionné"
                             Click="BtnOpenBatchExtFile_Click" />
                     <Button x:Name="BtnPreviewBatchExt"
                             Grid.Column="3"
                             Content="Aperçu"
                             Style="{StaticResource NeutralButtonStyle}"
                             Margin="0,0,4,0"
-                            ToolTip="Inspecter les lignes et identifiants détectés dans le fichier Batch"
                             Click="BtnPreviewExtFile_Click" />
                     <Button x:Name="BtnDefaultQcExt"
                             Grid.Column="4"
@@ -219,9 +405,9 @@
                             Style="{StaticResource NeutralButtonStyle}"
                             Margin="0,0,4,0"
                             Visibility="Collapsed"
-                            ToolTip="Restaurer le chemin réseau Excel générique par défaut"
                             Click="BtnUseDefaultQcExtFile_Click" />
-                    <Button Grid.Column="5"
+                    <Button x:Name="BtnBrowseExtCsv"
+                            Grid.Column="5"
                             Content="Parcourir"
                             Style="{StaticResource NeutralButtonStyle}"
                             Click="BtnBrowseExtCsv_Click" />
@@ -230,45 +416,42 @@
                             Content="Extraire Batch"
                             Click="BtnRunBatch_Click"
                             Style="{DynamicResource ActionButtonStyle}"
-                            Width="135" />
+                            Width="138" />
                 </Grid>
 
-                <!-- BARRE DE PROGRESSION DYNAMIQUE + CHRONOMÈTRE + STOP INTÉGRÉ -->
+                <!-- Barre de progression temps réel + Bouton Stop -->
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-
-                    <Border Grid.Column="0"
-                            Background="#F8FAFC"
+                    <Border Background="#F8FAFC"
                             BorderBrush="#E2E8F0"
                             BorderThickness="1"
                             CornerRadius="5"
                             Padding="10,5"
-                            Margin="0,0,6,0">
+                            Margin="0,0,8,0">
                         <Grid>
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
-                            <Grid Grid.Row="0">
+                            <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0"
-                                           FontSize="11.5"
-                                           TextTrimming="CharacterEllipsis"
-                                           VerticalAlignment="Center">
-                                    <Run x:Name="TxtExtBatchCurrentContract" Text="Prêt" Foreground="#334155" FontWeight="SemiBold" />
+                                <TextBlock FontSize="12"
+                                           Foreground="#334155"
+                                           TextTrimming="CharacterEllipsis">
+                                    <Run x:Name="TxtExtBatchCurrentContract" Text="Prêt" />
                                 </TextBlock>
-                                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                    <TextBlock x:Name="TxtExtBatchProcessedCount" Text="0" FontWeight="Bold" Foreground="#0F172A" FontSize="11.5" />
-                                    <TextBlock Text="/" Foreground="#64748B" FontSize="11.5" Margin="2,0" />
-                                    <TextBlock x:Name="TxtExtBatchPlannedCount" Text="0" FontWeight="Bold" Foreground="#0F172A" FontSize="11.5" />
-                                    <TextBlock x:Name="TxtExtElapsedTime" Text="  0.0s" FontWeight="SemiBold" Foreground="#64748B" FontSize="11.5" Margin="8,0,8,0" />
-                                    <TextBlock x:Name="TxtExtBatchProgressPercentage" Text="0%" FontWeight="Bold" FontSize="11.5" Foreground="#2563EB" />
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="10,0,0,0">
+                                    <TextBlock x:Name="TxtExtBatchProcessedCount" Text="0" FontSize="12" FontWeight="SemiBold" />
+                                    <TextBlock Text=" / " FontSize="12" Foreground="#64748B" />
+                                    <TextBlock x:Name="TxtExtBatchPlannedCount" Text="0" FontSize="12" Foreground="#64748B" />
+                                    <TextBlock x:Name="TxtExtElapsedTime" Text="  0.0s" FontSize="12" Foreground="#64748B" Margin="8,0" />
+                                    <TextBlock x:Name="TxtExtBatchProgressPercentage" Text="0%" FontSize="12" FontWeight="Bold" Foreground="#2563EB" />
                                 </StackPanel>
                             </Grid>
                             <ProgressBar x:Name="ProgressBatchExtraction"
@@ -276,221 +459,498 @@
                                          Height="4"
                                          Margin="0,4,0,0"
                                          Minimum="0"
-                                         Maximum="1000"
-                                         Value="0"
-                                         Foreground="#2563EB"
-                                         Background="#E2E8F0" />
+                                         Maximum="1000" />
                         </Grid>
                     </Border>
-
                     <Button x:Name="BtnCancelSingleExt"
                             Grid.Column="1"
                             Content="Stop"
                             Click="BtnCancelExtraction_Click"
                             Style="{DynamicResource CancelButtonStyle}"
-                            Width="74"
+                            Width="76"
                             IsEnabled="False" />
                 </Grid>
             </StackPanel>
         </Border>
 
-        <!-- TABLEAU DES RÉSULTATS (8 COLONNES SANS ASCENSEUR HORIZONTAL, FOND BLANC SOBRE, ÉCHECS EN ROUGE) -->
-        <Border Grid.Row="2" Style="{StaticResource CardStyle}" Padding="14,10">
+        <!-- ======================================================================= -->
+        <!-- 2. CARTE DATAGRID 9 COLONNES DENSES, PASTILLES FILTRES & PASSERELLE     -->
+        <!-- ======================================================================= -->
+        <Border Grid.Row="2" Style="{StaticResource CardStyle}">
             <Grid>
                 <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
-                <!-- BARRE COMPTEURS DISCRÈTE + RECHERCHE + FILTRE -->
-                <Grid Grid.Row="0" Margin="0,0,0,8">
+                <!-- Ligne 1 : 5 Pastilles de filtrage rapide + Bouton Passerelle vers Activation -->
+                <Grid Grid.Row="0" Margin="0,0,0,7">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
 
-                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,14,0">
-                        <TextBlock Text="Total : " FontSize="12" Foreground="#64748B" VerticalAlignment="Center" Cursor="Hand" MouseLeftButtonDown="BadgeExtAll_Click" />
-                        <TextBlock x:Name="TxtTotalCount" Text="0" FontSize="12" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center" Cursor="Hand" MouseLeftButtonDown="BadgeExtAll_Click" />
-                        <TextBlock Text="   ·   Actifs : " FontSize="12" Foreground="#64748B" VerticalAlignment="Center" Cursor="Hand" MouseLeftButtonDown="BadgeExtGreen_Click" />
-                        <TextBlock x:Name="TxtOkCount" Text="0" FontSize="12" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center" Cursor="Hand" MouseLeftButtonDown="BadgeExtGreen_Click" />
-                        <TextBlock Text="   ·   Échecs : " FontSize="12" Foreground="#64748B" VerticalAlignment="Center" Cursor="Hand" MouseLeftButtonDown="BadgeExtFailed_Click" />
-                        <TextBlock x:Name="TxtKoCount" Text="0" FontSize="12" FontWeight="Bold" Foreground="#DC2626" VerticalAlignment="Center" Cursor="Hand" MouseLeftButtonDown="BadgeExtFailed_Click" />
-                    </StackPanel>
+                    <WrapPanel Grid.Column="0" VerticalAlignment="Center">
+                        <RadioButton x:Name="RbExtFilterAll"
+                                     GroupName="ExtractionQuickFilters"
+                                     Tag="ALL"
+                                     IsChecked="True"
+                                     Style="{StaticResource FilterPillRadioStyle}"
+                                     Checked="QuickExtFilterPill_Checked">
+                            <TextBlock x:Name="TxtExtFilterAllCount" Text="Tous (0)" />
+                        </RadioButton>
 
-                    <Grid Grid.Column="1" Margin="0,0,10,0">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="8" />
-                            <ColumnDefinition Width="165" />
-                        </Grid.ColumnDefinitions>
-                        <TextBox x:Name="TxtFilterExtHistory"
-                                 Grid.Column="0"
-                                 Style="{StaticResource InputTextBoxStyle}"
-                                 MinHeight="28"
-                                 Padding="8,3"
-                                 FontSize="12"
-                                 ToolTip="Filtrer par Contrat, Demand ID, Produit, LISA ID ou Canal"
-                                 TextChanged="FilterExtHistory_Changed" />
-                        <ComboBox x:Name="CmbFilterExtStatus"
-                                  Grid.Column="2"
-                                  Style="{StaticResource InputComboBoxStyle}"
-                                  MinHeight="28"
-                                  Padding="8,3"
-                                  FontSize="12"
-                                  SelectedIndex="0"
-                                  SelectionChanged="FilterExtHistory_Changed">
-                            <ComboBoxItem Content="Tous les statuts" Tag="ALL" />
-                            <ComboBoxItem Content="Actifs uniquement" Tag="OK" />
-                            <ComboBoxItem Content="Échecs / ELIA seul" Tag="KO_OR_ELIA" />
-                        </ComboBox>
-                    </Grid>
+                        <RadioButton x:Name="RbExtFilterActiveLisa"
+                                     GroupName="ExtractionQuickFilters"
+                                     Tag="ACTIVE_LISA"
+                                     Style="{StaticResource FilterPillRadioStyle}"
+                                     Checked="QuickExtFilterPill_Checked">
+                            <TextBlock x:Name="TxtExtFilterActiveCount" Text="Actifs LISA (0)" />
+                        </RadioButton>
 
-                    <StackPanel Grid.Column="2" Orientation="Horizontal">
+                        <RadioButton x:Name="RbExtFilterEliaOnly"
+                                     GroupName="ExtractionQuickFilters"
+                                     Tag="ELIA_ONLY"
+                                     Style="{StaticResource FilterPillRadioStyle}"
+                                     Checked="QuickExtFilterPill_Checked">
+                            <TextBlock x:Name="TxtExtFilterEliaOnlyCount" Text="ELIA seul (Non actifs) (0)" />
+                        </RadioButton>
+
+                        <RadioButton x:Name="RbExtFilterBrokerPreD0"
+                                     GroupName="ExtractionQuickFilters"
+                                     Tag="BROKER_PRE_D0"
+                                     Style="{StaticResource FilterPillRadioStyle}"
+                                     Checked="QuickExtFilterPill_Checked">
+                            <TextBlock x:Name="TxtExtFilterBrokerPreD0Count" Text="Broker Pré-D0 (0)" />
+                        </RadioButton>
+
+                        <RadioButton x:Name="RbExtFilterErrors"
+                                     GroupName="ExtractionQuickFilters"
+                                     Tag="ERRORS"
+                                     Style="{StaticResource FilterPillRadioStyle}"
+                                     Checked="QuickExtFilterPill_Checked">
+                            <TextBlock x:Name="TxtExtFilterErrorsCount" Text="Erreurs / Introuvables (0)" />
+                        </RadioButton>
+                    </WrapPanel>
+
+                    <Button x:Name="BtnSendNonActiveToAct"
+                            Grid.Column="1"
+                            Style="{StaticResource BridgeActionButtonStyle}"
+                            IsEnabled="False"
+                            Click="BtnSendNonActiveToAct_Click"
+                            ToolTip="Bascule vers Activation sur le même environnement : charge les contrats PRÊT (ELIA SEUL) en lot Passe 1 et synchronise les contrats BROKER PRÉ-D0 dans la file de reprise D0 sans jamais relancer ADDPRCT.">
+                        <TextBlock x:Name="TxtSendNonActiveBtnLabel" Text="Envoyer les Non-Actifs vers Activation (0)" />
+                    </Button>
+                </Grid>
+
+                <!-- Ligne 2 : Recherche texte + Case optionnelle Grouper par Produit LISA + Actions -->
+                <Grid Grid.Row="1" Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <TextBox x:Name="TxtFilterExtHistory"
+                             Grid.Column="0"
+                             Style="{StaticResource InputTextBoxStyle}"
+                             Margin="0,0,12,0"
+                             TextChanged="FilterExtHistory_Changed"
+                             ToolTip="Filtrer instantanément par N° contrat, demande, UCON, NO_CNT, canal, catégorie C01/C05, C_PROP, fonds, taux ou diagnostic" />
+
+                    <CheckBox x:Name="ChkGroupByLisaProduct"
+                              Grid.Column="1"
+                              Content="Grouper par Produit LISA"
+                              IsChecked="False"
+                              VerticalAlignment="Center"
+                              FontSize="12"
+                              FontWeight="SemiBold"
+                              Foreground="#334155"
+                              Margin="0,0,14,0"
+                              Cursor="Hand"
+                              Checked="ChkGroupByLisaProduct_Changed"
+                              Unchecked="ChkGroupByLisaProduct_Changed"
+                              ToolTip="Regrouper optionnellement les lignes par code produit LISA (C_PROP). Décoché par défaut pour préserver l'ordre numérique Excel." />
+
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="BtnInspectSelectedExt"
+                                Content="Inspecter SQL"
+                                Click="BtnInspectSelectedExt_Click"
+                                Style="{StaticResource NeutralButtonStyle}"
+                                Margin="0,0,5,0"
+                                ToolTip="Ouvrir l'inspecteur détaillé des tables SQL et métadonnées pour la ligne sélectionnée (ou double-clic)" />
                         <Button x:Name="BtnExportExtHistoryCsv"
                                 Content="Exporter CSV"
                                 Click="BtnExportExtHistoryCsv_Click"
                                 Style="{StaticResource NeutralButtonStyle}"
-                                Padding="10,4"
-                                Margin="0,0,5,0" />
+                                Margin="0,0,5,0"
+                                ToolTip="Exporter l'historique d'extraction complet au format CSV rétro-compatible enrichi" />
                         <Button x:Name="BtnClearHistory"
                                 Content="Vider"
                                 Click="BtnClearHistory_Click"
-                                Style="{StaticResource NeutralButtonStyle}"
-                                Padding="10,4" />
+                                Style="{StaticResource NeutralButtonStyle}" />
                     </StackPanel>
                 </Grid>
 
-                <ListView x:Name="ListHistory"
-                          Grid.Row="1"
+                <!-- DataGrid 9 Colonnes Denses Virtualisées (~34 px, tri Excel croissant par défaut) -->
+                <DataGrid x:Name="GridExtractionHistory"
+                          Grid.Row="2"
                           Background="White"
                           BorderBrush="#E2E8F0"
                           BorderThickness="1"
+                          GridLinesVisibility="None"
+                          HeadersVisibility="Column"
+                          AutoGenerateColumns="False"
+                          IsReadOnly="True"
+                          CanUserAddRows="False"
+                          CanUserDeleteRows="False"
+                          CanUserReorderColumns="True"
+                          CanUserResizeRows="False"
+                          CanUserSortColumns="True"
+                          SelectionMode="Single"
+                          SelectionUnit="FullRow"
+                          EnableRowVirtualization="True"
+                          EnableColumnVirtualization="False"
                           VirtualizingPanel.IsVirtualizing="True"
+                          VirtualizingPanel.IsVirtualizingWhenGrouping="True"
                           VirtualizingPanel.VirtualizationMode="Recycling"
-                          MouseDoubleClick="ListHistory_MouseDoubleClick"
-                          SizeChanged="ListHistory_SizeChanged"
+                          ScrollViewer.CanContentScroll="True"
                           ScrollViewer.VerticalScrollBarVisibility="Auto"
-                          ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                          ScrollViewer.CanContentScroll="True">
-                    <ListView.ContextMenu>
+                          ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                          ColumnHeaderStyle="{StaticResource ModernDataGridHeaderStyle}"
+                          CellStyle="{StaticResource ModernDataGridCellStyle}"
+                          MouseDoubleClick="GridExtractionHistory_MouseDoubleClick">
+
+                    <DataGrid.GroupStyle>
+                        <GroupStyle HeaderTemplate="{StaticResource ProductGroupHeaderTemplate}">
+                            <GroupStyle.Panel>
+                                <ItemsPanelTemplate>
+                                    <DataGridRowsPresenter />
+                                </ItemsPanelTemplate>
+                            </GroupStyle.Panel>
+                        </GroupStyle>
+                    </DataGrid.GroupStyle>
+
+                    <DataGrid.ContextMenu>
                         <ContextMenu>
-                            <MenuItem Header="Ouvrir le rapport complet (SQL &amp; Métadonnées)" Click="MenuExtInspect_Click" FontWeight="SemiBold" />
-                            <MenuItem Header="Charger dans l'entrée unitaire" Click="MenuExtLoadSingle_Click" />
+                            <MenuItem Header="Ouvrir le rapport complet (SQL &amp; Métadonnées)"
+                                      Click="MenuExtInspect_Click"
+                                      FontWeight="SemiBold" />
+                            <MenuItem Header="Charger dans l'entrée unitaire"
+                                      Click="MenuExtLoadSingle_Click" />
                             <Separator />
-                            <MenuItem Header="Copier le N° de Contrat" Click="MenuExtCopyContract_Click" />
-                            <MenuItem Header="Copier le Demand ID" Click="MenuExtCopyDemand_Click" />
-                            <MenuItem Header="Ouvrir le fichier CSV extrait" Click="MenuExtOpenCsv_Click" />
+                            <MenuItem Header="Copier le N° de Contrat (3-7-2)"
+                                      Click="MenuExtCopyContract_Click" />
+                            <MenuItem Header="Copier le N° de Demande"
+                                      Click="MenuExtCopyDemand_Click" />
+                            <MenuItem Header="Ouvrir le fichier CSV extrait"
+                                      Click="MenuExtOpenCsv_Click" />
                             <Separator />
-                            <MenuItem Header="Envoyer vers Activation Contrats" Click="MenuExtSendToActivation_Click" />
+                            <MenuItem Header="Envoyer vers Activation Contrats"
+                                      Click="MenuExtSendToActivation_Click" />
                         </ContextMenu>
-                    </ListView.ContextMenu>
-                    <ListView.ItemContainerStyle>
-                        <Style TargetType="ListViewItem">
-                            <Setter Property="Padding" Value="4,5" />
-                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                    </DataGrid.ContextMenu>
+
+                    <DataGrid.RowStyle>
+                        <Style TargetType="DataGridRow">
                             <Setter Property="Background" Value="White" />
                             <Setter Property="BorderBrush" Value="#F1F5F9" />
                             <Setter Property="BorderThickness" Value="0,0,0,1" />
+                            <Setter Property="MinHeight" Value="34" />
                             <Style.Triggers>
-                                <DataTrigger Binding="{Binding IsFailed}" Value="True">
-                                    <Setter Property="Background" Value="#FEF2F2" />
-                                    <Setter Property="BorderBrush" Value="#FECACA" />
+                                <DataTrigger Binding="{Binding LisaStateVisualKind}" Value="BrokerPreD0">
+                                    <Setter Property="Background" Value="#FFFDF5" />
                                 </DataTrigger>
+                                <DataTrigger Binding="{Binding LisaStateVisualKind}" Value="Error">
+                                    <Setter Property="Background" Value="#FEF2F2" />
+                                </DataTrigger>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter Property="Background" Value="#F8FAFC" />
+                                </Trigger>
                                 <Trigger Property="IsSelected" Value="True">
                                     <Setter Property="Background" Value="#EFF6FF" />
                                 </Trigger>
                             </Style.Triggers>
                         </Style>
-                    </ListView.ItemContainerStyle>
-                    <ListView.View>
-                        <GridView AllowsColumnReorder="True">
-                            <!-- 1. STATUT -->
-                            <GridViewColumn Header="Statut" Width="92">
-                                <GridViewColumn.CellTemplate>
-                                    <DataTemplate>
-                                        <TextBlock x:Name="StatusText"
-                                                   Text="{Binding StatusBadgeText}"
-                                                   FontWeight="Bold"
-                                                   FontSize="11.5"
-                                                   Foreground="#334155" />
-                                        <DataTemplate.Triggers>
-                                            <DataTrigger Binding="{Binding IsFailed}" Value="True">
-                                                <Setter TargetName="StatusText" Property="Foreground" Value="#DC2626" />
-                                            </DataTrigger>
-                                        </DataTemplate.Triggers>
-                                    </DataTemplate>
-                                </GridViewColumn.CellTemplate>
-                            </GridViewColumn>
+                    </DataGrid.RowStyle>
 
-                            <!-- 2. LIGNE EXCEL -->
-                            <GridViewColumn Header="Ligne" DisplayMemberBinding="{Binding RowNum}" Width="50" />
+                    <DataGrid.Columns>
+                        <!-- 1. # (Tri numérique strict croissant via RowSortOrder) -->
+                        <DataGridTemplateColumn Header="#"
+                                                Width="50"
+                                                SortMemberPath="RowSortOrder">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding RowDisplay}"
+                                               FontFamily="Consolas"
+                                               FontSize="11.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="#64748B" />
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
 
-                            <!-- 3. TEMPS (HH:mm:ss) -->
-                            <GridViewColumn Header="Temps" DisplayMemberBinding="{Binding Time}" Width="66" />
+                        <!-- 2. N° Demande -->
+                        <DataGridTemplateColumn Header="N° Demande"
+                                                Width="96"
+                                                SortMemberPath="Hdmd">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding DemandDisplay}"
+                                               FontFamily="Consolas"
+                                               FontSize="12"
+                                               Foreground="#334155"
+                                               TextTrimming="CharacterEllipsis"
+                                               ToolTip="{Binding DemandTooltip}" />
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
 
-                            <!-- 4. CONTRAT -->
-                            <GridViewColumn Header="Contrat" Width="120">
-                                <GridViewColumn.CellTemplate>
-                                    <DataTemplate>
-                                        <TextBlock Text="{Binding ContractId}" FontWeight="SemiBold" FontFamily="Consolas" FontSize="12" Foreground="#0F172A" />
-                                    </DataTemplate>
-                                </GridViewColumn.CellTemplate>
-                            </GridViewColumn>
-
-                            <!-- 5. LISA / DEMAND -->
-                            <GridViewColumn Header="LISA / Demand" Width="140">
-                                <GridViewColumn.CellTemplate>
-                                    <DataTemplate>
-                                        <TextBlock Text="{Binding LisaAndDemandDisplay}"
+                        <!-- 3. N° Contrat (3-7-2 en gras Consolas + bouton copie rapide 1 clic + infobulle NO_CNT) -->
+                        <DataGridTemplateColumn Header="N° Contrat"
+                                                Width="152"
+                                                SortMemberPath="ContractId">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <Grid ToolTip="{Binding ContractTooltip}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0"
+                                                   Text="{Binding ContractId}"
                                                    FontFamily="Consolas"
-                                                   FontSize="11.5"
-                                                   Foreground="#475569"
-                                                   TextTrimming="CharacterEllipsis"
-                                                   ToolTip="{Binding LisaAndDemandDisplay}" />
-                                    </DataTemplate>
-                                </GridViewColumn.CellTemplate>
-                            </GridViewColumn>
-
-                            <!-- 6. BRANCHE -->
-                            <GridViewColumn Header="Branche" DisplayMemberBinding="{Binding ShortBranchDisplay}" Width="58" />
-
-                            <!-- 7. PRODUIT / CANAL -->
-                            <GridViewColumn Header="Produit / Canal" Width="180">
-                                <GridViewColumn.CellTemplate>
-                                    <DataTemplate>
-                                        <TextBlock Text="{Binding CompactProductChannelDisplay}"
-                                                   FontSize="11.5"
-                                                   Foreground="#334155"
-                                                   TextTrimming="CharacterEllipsis"
-                                                   ToolTip="{Binding CompactProductChannelDisplay}" />
-                                    </DataTemplate>
-                                </GridViewColumn.CellTemplate>
-                            </GridViewColumn>
-
-                            <!-- 8. DÉTAIL / MESSAGE (OCCUPE TOUTE LA LARGEUR RESTANTE) -->
-                            <GridViewColumn x:Name="ColExtDetail" Header="Détail / Résultat" Width="260">
-                                <GridViewColumn.CellTemplate>
-                                    <DataTemplate>
-                                        <TextBlock x:Name="DiagText"
-                                                   Text="{Binding SummaryDisplay}"
-                                                   Foreground="#475569"
+                                                   FontWeight="Bold"
                                                    FontSize="12"
+                                                   Foreground="#0F172A"
                                                    TextTrimming="CharacterEllipsis"
-                                                   ToolTip="{Binding SummaryDisplay}" />
-                                        <DataTemplate.Triggers>
-                                            <DataTrigger Binding="{Binding IsFailed}" Value="True">
-                                                <Setter TargetName="DiagText" Property="Foreground" Value="#DC2626" />
-                                                <Setter TargetName="DiagText" Property="FontWeight" Value="SemiBold" />
-                                            </DataTrigger>
-                                        </DataTemplate.Triggers>
-                                    </DataTemplate>
-                                </GridViewColumn.CellTemplate>
-                            </GridViewColumn>
-                        </GridView>
-                    </ListView.View>
-                </ListView>
+                                                   VerticalAlignment="Center" />
+                                        <Button Grid.Column="1"
+                                                Content="Copier"
+                                                Tag="{Binding}"
+                                                Visibility="{Binding HasCopyableContract, Converter={StaticResource BoolToVis}}"
+                                                Style="{StaticResource InlineRowButtonStyle}"
+                                                Margin="4,0,0,0"
+                                                ToolTip="Copier ce N° de contrat (3-7-2)"
+                                                Click="BtnExtRowCopyContract_Click" />
+                                    </Grid>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+
+                        <!-- 4. Canal (Badge BANQUE bleu ardoise vs BROKER ambre) -->
+                        <DataGridTemplateColumn Header="Canal"
+                                                Width="84"
+                                                SortMemberPath="ChannelBadgeText">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <Border x:Name="BdChannel"
+                                            Background="#F1F5F9"
+                                            BorderBrush="#CBD5E1"
+                                            BorderThickness="1"
+                                            CornerRadius="4"
+                                            Padding="6,1.5"
+                                            HorizontalAlignment="Left"
+                                            ToolTip="{Binding ChannelTooltip}">
+                                        <TextBlock x:Name="TxtChannel"
+                                                   Text="{Binding ChannelBadgeText}"
+                                                   FontSize="10.5"
+                                                   FontWeight="Bold"
+                                                   Foreground="#475569" />
+                                    </Border>
+                                    <DataTemplate.Triggers>
+                                        <DataTrigger Binding="{Binding ChannelVisualKind}" Value="Bank">
+                                            <Setter TargetName="BdChannel" Property="Background" Value="#EFF6FF" />
+                                            <Setter TargetName="BdChannel" Property="BorderBrush" Value="#BFDBFE" />
+                                            <Setter TargetName="TxtChannel" Property="Foreground" Value="#1E40AF" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding ChannelVisualKind}" Value="Broker">
+                                            <Setter TargetName="BdChannel" Property="Background" Value="#FEF3C7" />
+                                            <Setter TargetName="BdChannel" Property="BorderBrush" Value="#F59E0B" />
+                                            <Setter TargetName="TxtChannel" Property="Foreground" Value="#B45309" />
+                                        </DataTrigger>
+                                    </DataTemplate.Triggers>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+
+                        <!-- 5. Catégorie Produit (Badge C01 B21/B23, C05 Sans/Avec Fonds + code produit / C_PROP) -->
+                        <DataGridTemplateColumn Header="Catégorie Produit"
+                                                Width="166"
+                                                SortMemberPath="CategoryDisplay">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <StackPanel Orientation="Horizontal"
+                                                VerticalAlignment="Center"
+                                                ToolTip="{Binding CategoryTooltip}">
+                                        <Border x:Name="BdCat"
+                                                Background="#F1F5F9"
+                                                BorderBrush="#CBD5E1"
+                                                BorderThickness="1"
+                                                CornerRadius="4"
+                                                Padding="6,1.5"
+                                                VerticalAlignment="Center">
+                                            <TextBlock x:Name="TxtCat"
+                                                       Text="{Binding CategoryDisplay}"
+                                                       FontSize="10.5"
+                                                       FontWeight="Bold"
+                                                       Foreground="#334155" />
+                                        </Border>
+                                        <TextBlock Text="{Binding ProductCodeAndLisaInline}"
+                                                   FontFamily="Consolas"
+                                                   FontSize="10.5"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="#64748B"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center"
+                                                   Margin="5,0,0,0" />
+                                    </StackPanel>
+                                    <DataTemplate.Triggers>
+                                        <DataTrigger Binding="{Binding CategoryVisualKind}" Value="C01B23">
+                                            <Setter TargetName="BdCat" Property="Background" Value="#EEF2FF" />
+                                            <Setter TargetName="BdCat" Property="BorderBrush" Value="#C7D2FE" />
+                                            <Setter TargetName="TxtCat" Property="Foreground" Value="#4338CA" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding CategoryVisualKind}" Value="C05NoFunds">
+                                            <Setter TargetName="BdCat" Property="Background" Value="#ECFEFF" />
+                                            <Setter TargetName="BdCat" Property="BorderBrush" Value="#A5F3FC" />
+                                            <Setter TargetName="TxtCat" Property="Foreground" Value="#0E7490" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding CategoryVisualKind}" Value="C05WithFunds">
+                                            <Setter TargetName="BdCat" Property="Background" Value="#F5F3FF" />
+                                            <Setter TargetName="BdCat" Property="BorderBrush" Value="#DDD6FE" />
+                                            <Setter TargetName="TxtCat" Property="Foreground" Value="#6D28D9" />
+                                        </DataTrigger>
+                                    </DataTemplate.Triggers>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+
+                        <!-- 6. État LISA / ELIA (ACTIF LISA, PRÊT (ELIA SEUL), BROKER PRÉ-D0, INTROUVABLE) -->
+                        <DataGridTemplateColumn Header="État LISA / ELIA"
+                                                Width="138"
+                                                SortMemberPath="LisaStateBadgeText">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <Border x:Name="BdLisaState"
+                                            Background="#F1F5F9"
+                                            BorderBrush="#CBD5E1"
+                                            BorderThickness="1"
+                                            CornerRadius="4"
+                                            Padding="7,1.5"
+                                            HorizontalAlignment="Left"
+                                            ToolTip="{Binding SynthesisTooltip}">
+                                        <TextBlock x:Name="TxtLisaState"
+                                                   Text="{Binding LisaStateBadgeText}"
+                                                   FontSize="10.5"
+                                                   FontWeight="Bold"
+                                                   Foreground="#334155" />
+                                    </Border>
+                                    <DataTemplate.Triggers>
+                                        <DataTrigger Binding="{Binding LisaStateVisualKind}" Value="ActiveLisa">
+                                            <Setter TargetName="BdLisaState" Property="Background" Value="#DCFCE7" />
+                                            <Setter TargetName="BdLisaState" Property="BorderBrush" Value="#86EFAC" />
+                                            <Setter TargetName="TxtLisaState" Property="Foreground" Value="#15803D" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding LisaStateVisualKind}" Value="LisaNonFour">
+                                            <Setter TargetName="BdLisaState" Property="Background" Value="#EDE9FE" />
+                                            <Setter TargetName="BdLisaState" Property="BorderBrush" Value="#C4B5FD" />
+                                            <Setter TargetName="TxtLisaState" Property="Foreground" Value="#6D28D9" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding LisaStateVisualKind}" Value="EliaOnly">
+                                            <Setter TargetName="BdLisaState" Property="Background" Value="#E0F2FE" />
+                                            <Setter TargetName="BdLisaState" Property="BorderBrush" Value="#7DD3FC" />
+                                            <Setter TargetName="TxtLisaState" Property="Foreground" Value="#0369A1" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding LisaStateVisualKind}" Value="BrokerPreD0">
+                                            <Setter TargetName="BdLisaState" Property="Background" Value="#FEF3C7" />
+                                            <Setter TargetName="BdLisaState" Property="BorderBrush" Value="#F59E0B" />
+                                            <Setter TargetName="TxtLisaState" Property="Foreground" Value="#B45309" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding LisaStateVisualKind}" Value="Error">
+                                            <Setter TargetName="BdLisaState" Property="Background" Value="#FEE2E2" />
+                                            <Setter TargetName="BdLisaState" Property="BorderBrush" Value="#FCA5A5" />
+                                            <Setter TargetName="TxtLisaState" Property="Foreground" Value="#DC2626" />
+                                        </DataTrigger>
+                                    </DataTemplate.Triggers>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+
+                        <!-- 7. Prime & Date N (Prime brute formatée ou — pour C05 + RunDate lisible d'un coup d'œil) -->
+                        <DataGridTemplateColumn Header="Prime &amp; Date N"
+                                                Width="136"
+                                                SortMemberPath="PremiumSortValue">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <StackPanel VerticalAlignment="Center"
+                                                ToolTip="{Binding PrimeAndDateTooltip}">
+                                        <TextBlock Text="{Binding PremiumCompactDisplay}"
+                                                   FontFamily="Consolas"
+                                                   FontSize="12"
+                                                   FontWeight="Bold"
+                                                   Foreground="#0F172A"
+                                                   TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Text="{Binding RunDateInlineDisplay}"
+                                                   FontFamily="Consolas"
+                                                   FontSize="10"
+                                                   Foreground="#64748B"
+                                                   TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+
+                        <!-- 8. Fonds / Taux (Colonne adaptative : codes fonds + VNI/Mvt ou Taux garanti Client/Tarifaire) -->
+                        <DataGridTemplateColumn Header="Fonds / Taux"
+                                                Width="190"
+                                                SortMemberPath="FundsOrRatesHeadline">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding FundsOrRatesHeadline}"
+                                               FontFamily="Consolas"
+                                               FontSize="11"
+                                               FontWeight="SemiBold"
+                                               Foreground="#334155"
+                                               TextTrimming="CharacterEllipsis"
+                                               VerticalAlignment="Center"
+                                               ToolTip="{Binding FundsOrRatesTooltip}" />
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+
+                        <!-- 9. Synthèse & Diagnostic (* largeur restante sans troncature aveugle) -->
+                        <DataGridTemplateColumn Header="Synthèse &amp; Diagnostic"
+                                                Width="*"
+                                                MinWidth="220"
+                                                SortMemberPath="DiagnosticHeadline">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <TextBlock x:Name="TxtExtDiag"
+                                               Text="{Binding DiagnosticHeadline}"
+                                               FontSize="11.5"
+                                               Foreground="#475569"
+                                               TextWrapping="Wrap"
+                                               MaxHeight="36"
+                                               TextTrimming="CharacterEllipsis"
+                                               VerticalAlignment="Center"
+                                               ToolTip="{Binding SynthesisTooltip}" />
+                                    <DataTemplate.Triggers>
+                                        <DataTrigger Binding="{Binding LisaStateVisualKind}" Value="BrokerPreD0">
+                                            <Setter TargetName="TxtExtDiag" Property="Foreground" Value="#92400E" />
+                                            <Setter TargetName="TxtExtDiag" Property="FontWeight" Value="SemiBold" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding LisaStateVisualKind}" Value="Error">
+                                            <Setter TargetName="TxtExtDiag" Property="Foreground" Value="#DC2626" />
+                                            <Setter TargetName="TxtExtDiag" Property="FontWeight" Value="SemiBold" />
+                                        </DataTrigger>
+                                    </DataTemplate.Triggers>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                    </DataGrid.Columns>
+                </DataGrid>
             </Grid>
         </Border>
     </Grid>

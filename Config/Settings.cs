@@ -39,6 +39,12 @@ namespace AutoActivator.Config
         public static readonly string LogDir =
             Path.Combine(DataDir, "logs");
 
+        public static readonly string StateDir =
+            Path.Combine(DataDir, "state");
+
+        public static readonly string BrokerPendingQueueFile =
+            Path.Combine(StateDir, "pending_broker_queue.json");
+
         public static readonly string JclNetworkFolder =
             @"\\Jafile02\elia\11 - Technical Architecture\11 - IS Tooling\01 - Tools\LVCHAIN\JCL";
 
@@ -65,6 +71,7 @@ namespace AutoActivator.Config
             Directory.CreateDirectory(BaselineDir);
             Directory.CreateDirectory(SnapshotDir);
             Directory.CreateDirectory(LogDir);
+            Directory.CreateDirectory(StateDir);
         }
 
         public static bool IsJclNetworkFolderAvailable()

@@ -1,5 +1,6 @@
 using AutoActivator.Config;
 using AutoActivator.Models;
+using AutoActivator.Services.Branch23Activation;
 using AutoActivator.Utils;
 using System;
 using System.Collections.Concurrent;
@@ -9,18 +10,21 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace AutoActivator.Services
 {
     /// <summary>
-    /// Traite les activations en masse depuis un fichier CSV/Excel.
-    /// Découpé en classes partielles :
-    /// - BatchActivationService.cs : Orchestration du batch et traitement par contrat ;
-    /// - BatchActivationService.Helpers.cs : Lecture CSV (avec numéro de ligne Excel exact) et helpers ;
-    /// - BatchActivationService.Reporting.cs : Génération du rapport détaillé de batch.
+    /// Orchestrateur d'activations en masse (Batch mixte Banque / Broker en 2 passes) :
+    /// - Sous-phase A (PreAnalyzeBatchAsync) : résolution SQL parallèle bornée (4 connexions max),
+    ///   classification stricte C01 B21/B23 & C05 Sans/Avec Fonds, et protection contre les overrides globaux ;
+    /// - Sous-phase B (RunBatchAsync) :
+    ///   1. Mise en file immédiate des C05 Broker (0 JCL pré-D0, zéro attente Mainframe) ;
+    ///   2. Exécution prioritaire sur Mainframe des C01 Broker (ADDPRCT -> LVPP06U -> LVPG22U) puis mise en file Broker ;
+    ///   3. Exécution continue de bout en bout de tous les contrats Banque ;
+    /// - Passe 2 (ResumePendingBrokersAsync) : reprise groupée à partir de LI1J04D0 -> LI1J04D2 -> garde-fou SCNTT0
+    ///   (+ VNI/LVDQ si applicable) avec isolation stricte D000/Q000 et rétention intelligente en cas d'oubli Web ou d'erreur.
     /// </summary>
     public sealed partial class BatchActivationService
     {
@@ -29,17 +33,136 @@ namespace AutoActivator.Services
         private const int MaximumConcurrentMainframeExecutions = 1;
 
         private readonly ActivationDataService _dataService;
+        private readonly BrokerPendingQueueService _brokerQueueService;
+        private readonly IBrokerWebActivationPreChecker _brokerPreChecker;
 
         public string LastGeneratedReportPath { get; private set; } = string.Empty;
 
-        public BatchActivationService(ActivationDataService dataService)
+        public BrokerPendingQueueService BrokerQueueService => _brokerQueueService;
+
+        public BatchActivationService(
+            ActivationDataService dataService,
+            BrokerPendingQueueService? brokerQueueService = null,
+            IBrokerWebActivationPreChecker? brokerPreChecker = null)
         {
             _dataService = dataService ?? throw new ArgumentNullException(nameof(dataService));
+            _brokerQueueService = brokerQueueService ?? dataService.BrokerQueueService;
+            _brokerPreChecker = brokerPreChecker ?? new UnavailableBrokerWebActivationPreChecker();
         }
 
+        /// <summary>
+        /// Sous-phase A : Pré-analyse SQL parallèle bornée (4 connexions SQL max) de toutes les lignes d'un fichier Excel/CSV.
+        /// Réutilisable seule depuis l'UI (bouton « Pré-analyser Lot » du Lot 4) ou en entrée de RunBatchAsync.
+        /// </summary>
+        public async Task<BatchPreAnalysisSummary> PreAnalyzeBatchAsync(
+            string filePath,
+            string envValue,
+            string cus = "MDEEM",
+            string bucp = "",
+            string cmdpmt = "",
+            string defaultProcess = "",
+            bool skipPrime = false,
+            string username = "",
+            bool markAllAsBranch23 = false,
+            ActivationInputMode inputMode = ActivationInputMode.SqlAutocomplete,
+            ActivationJobSelection? jobSelection = null,
+            IReadOnlyDictionary<string, string>? uiOverrides = null,
+            Action<string>? onProgress = null,
+            Action<ContractActivationTrace>? onContractStatusUpdated = null,
+            Action<BatchPreAnalysisSummary>? onBatchPreAnalyzed = null,
+            CancellationToken token = default)
+        {
+            if (string.IsNullOrWhiteSpace(filePath))
+            {
+                throw new ArgumentException("The input file path is required.", nameof(filePath));
+            }
+            if (!File.Exists(filePath))
+            {
+                throw new FileNotFoundException("The batch input file does not exist.", filePath);
+            }
+            if (string.IsNullOrWhiteSpace(envValue))
+            {
+                throw new ArgumentException("The environment is required.", nameof(envValue));
+            }
+
+            inputMode.EnsureDefined();
+
+            var stopwatch = Stopwatch.StartNew();
+            string shortEnvironment = NormalizeShortEnvironment(envValue);
+            string environmentSuffix = Settings.NormalizeEnvironmentSuffix(shortEnvironment);
+            string effectiveCus = string.IsNullOrWhiteSpace(cus) ? "MDEEM" : cus.Trim().ToUpperInvariant();
+
+            IReadOnlyList<BatchInputItem> items =
+                await ReadInputFileAsync(filePath, token).ConfigureAwait(false);
+
+            if (items.Count == 0)
+            {
+                throw new InvalidOperationException(
+                    "The input file does not contain any usable contract or Demand ID.");
+            }
+
+            onProgress?.Invoke(
+                $"[SOUS-PHASE A] Pré-analyse SQL parallèle ({MaximumConcurrentDatabaseLookups} connexions max) de {items.Count} ligne(s) sur {environmentSuffix}...");
+
+            using var databaseSemaphore = new SemaphoreSlim(
+                MaximumConcurrentDatabaseLookups,
+                MaximumConcurrentDatabaseLookups);
+
+            Task<BatchPreAnalyzedRow>[] rowTasks = items
+                .Select(item => PreAnalyzeSingleRowInternalAsync(
+                    item,
+                    shortEnvironment,
+                    environmentSuffix,
+                    effectiveCus,
+                    bucp,
+                    cmdpmt,
+                    defaultProcess,
+                    skipPrime,
+                    username,
+                    markAllAsBranch23,
+                    inputMode,
+                    jobSelection,
+                    uiOverrides,
+                    databaseSemaphore,
+                    onProgress,
+                    onContractStatusUpdated,
+                    token))
+                .ToArray();
+
+            BatchPreAnalyzedRow[] resolvedRows = await Task.WhenAll(rowTasks).ConfigureAwait(false);
+            stopwatch.Stop();
+
+            List<BatchPreAnalyzedRow> orderedRows = resolvedRows
+                .OrderBy(r => r.RowNumber)
+                .ToList();
+
+            var summary = new BatchPreAnalysisSummary
+            {
+                FilePath = filePath,
+                Environment = environmentSuffix,
+                AnalyzedAt = DateTime.Now,
+                DurationMs = stopwatch.ElapsedMilliseconds,
+                Rows = orderedRows
+            };
+
+            onProgress?.Invoke(
+                $"[SOUS-PHASE A TERMINÉE en {summary.DurationMs / 1000.0:F2}s] " +
+                $"Total={summary.TotalCount} | Prêts={summary.ReadyCount} " +
+                $"(C05 Broker immédiats={summary.ImmediateC05BrokerCount}, C01 Broker prioritaires={summary.PriorityC01BrokerCount}, Banque={summary.BankCount}) | " +
+                $"Déjà actifs={summary.AlreadyActiveCount} | Bloqués={summary.BlockedCount}.");
+
+            onBatchPreAnalyzed?.Invoke(summary);
+            return summary;
+        }
+
+        /// <summary>
+        /// Exécute un lot complet en 2 sous-phases (Sous-phase A : Pré-analyse SQL ; Sous-phase B : Ordonnancement prioritaire Broker puis Banque).
+        /// Les contrats Broker mis en pause avant LI1J04D0 sont comptabilisés dans <c>pausedBrokerCount</c> et jamais dans <c>errorCount</c>.
+        /// </summary>
         public async Task<(
             int successCount,
             int alreadyActiveCount,
+            int pausedBrokerCount,
             int errorCount,
             string reportPath)> RunBatchAsync(
                 string filePath,
@@ -63,9 +186,14 @@ namespace AutoActivator.Services
                 ActivationJobSelection? jobSelection = null,
                 bool manualPaymentOverride = false,
                 IReadOnlyDictionary<string, string>? uiOverrides = null,
-                Action<string>? onReportSaved = null)
+                Action<string>? onReportSaved = null,
+                Action<BatchPreAnalysisSummary>? onBatchPreAnalyzed = null,
+                Action<ContractActivationTrace>? onContractStatusUpdated = null,
+                Action<IReadOnlyList<PendingBrokerActivationItem>>? onBrokerQueueUpdated = null,
+                BatchPreAnalysisSummary? preAnalyzedBatch = null)
         {
-            ValidateArguments(filePath, envValue, username, outputDir);
+            _ = isDemandId; // L'auto-détection par ligne Excel + bidirectionnelle SQL fait désormais foi.
+            ValidateBatchStartArguments(filePath, envValue, outputDir, preAnalyzedBatch);
 
             ServicePointManager.DefaultConnectionLimit = 500;
             ServicePointManager.Expect100Continue = false;
@@ -73,98 +201,281 @@ namespace AutoActivator.Services
             var batchStopwatch = Stopwatch.StartNew();
             DateTime batchStartTime = DateTime.Now;
 
+            string normalizedEnvironment = NormalizeShortEnvironment(envValue);
+            string environmentSuffix = Settings.NormalizeEnvironmentSuffix(normalizedEnvironment);
+            string effectiveCus = string.IsNullOrWhiteSpace(cus) ? "MDEEM" : cus.Trim().ToUpperInvariant();
+
             int successCount = 0;
             int alreadyActiveCount = 0;
+            int pausedBrokerCount = 0;
             int errorCount = 0;
             int processedItems = 0;
 
             var traces = new ConcurrentBag<ContractActivationTrace>();
-
-            IReadOnlyList<BatchInputItem> items =
-                await ReadInputFileAsync(filePath, token).ConfigureAwait(false);
-
-            int totalItems = items.Count;
-            if (totalItems == 0)
-            {
-                throw new InvalidOperationException(
-                    "The input file does not contain any usable contract or Demand ID.");
-            }
-
-            onBatchProgress?.Invoke(
-                new BatchProgressInfo
-                {
-                    CurrentItem = 0,
-                    TotalItems = totalItems,
-                    Status = "STARTING"
-                });
-
-            string normalizedEnvironment = NormalizeShortEnvironment(envValue);
-            string environmentSuffix = Settings.NormalizeEnvironmentSuffix(normalizedEnvironment);
-
-            bool fileContainsBranch23Overrides = items.Any(item => item.Branch23Override == true);
-            bool shouldPreloadBranch23Templates =
-                markAllAsBranch23 || fileContainsBranch23Overrides || inputMode.UsesSqlAutocomplete() || isDemandId;
-
-            onProgress?.Invoke("Authenticating with Mainframe and preloading JCL templates.");
-
-            await AuthenticateAndPreloadAsync(
-                    normalizedEnvironment,
-                    username,
-                    password,
-                    shouldPreloadBranch23Templates,
-                    onProgress,
-                    token)
-                .ConfigureAwait(false);
-
-            using var databaseSemaphore = new SemaphoreSlim(
-                MaximumConcurrentDatabaseLookups,
-                MaximumConcurrentDatabaseLookups);
-
-            using var mainframeSemaphore = new SemaphoreSlim(
-                MaximumConcurrentMainframeExecutions,
-                MaximumConcurrentMainframeExecutions);
-
-            onProgress?.Invoke($"Starting parallel ELIA resolution for {totalItems} item(s).");
-
-            List<Task> tasks = items.Select(
-                item => ProcessBatchItemAsync(
-                    item,
-                    isDemandId,
-                    normalizedEnvironment,
-                    environmentSuffix,
-                    cus,
-                    bucp,
-                    cmdpmt,
-                    channel,
-                    skipPrime,
-                    username,
-                    password,
-                    markAllAsBranch23,
-                    defaultBranch23Funds,
-                    inputMode,
-                    jobSelection,
-                    manualPaymentOverride,
-                    uiOverrides,
-                    totalItems,
-                    databaseSemaphore,
-                    mainframeSemaphore,
-                    traces,
-                    () => Interlocked.Increment(ref processedItems),
-                    () => Volatile.Read(ref processedItems),
-                    () => Interlocked.Increment(ref successCount),
-                    () => Interlocked.Increment(ref alreadyActiveCount),
-                    () => Interlocked.Increment(ref errorCount),
-                    onProgress,
-                    onContractCompleted,
-                    onBatchProgress,
-                    token))
-                .ToList();
-
             bool batchCancelled = false;
 
             try
             {
-                await Task.WhenAll(tasks).ConfigureAwait(false);
+                // =========================================================================
+                // SOUS-PHASE A : Pré-analyse SQL parallèle bornée (ou réutilisation validée)
+                // =========================================================================
+                BatchPreAnalysisSummary preAnalysis;
+                if (preAnalyzedBatch != null &&
+                    string.Equals(
+                        Settings.NormalizeEnvironmentSuffix(preAnalyzedBatch.Environment),
+                        environmentSuffix,
+                        StringComparison.OrdinalIgnoreCase) &&
+                    preAnalyzedBatch.Rows.Count > 0)
+                {
+                    preAnalysis = preAnalyzedBatch;
+                    onBatchPreAnalyzed?.Invoke(preAnalysis);
+                }
+                else
+                {
+                    preAnalysis = await PreAnalyzeBatchAsync(
+                            filePath,
+                            normalizedEnvironment,
+                            effectiveCus,
+                            bucp,
+                            cmdpmt,
+                            channel,
+                            skipPrime,
+                            username,
+                            markAllAsBranch23,
+                            inputMode,
+                            jobSelection,
+                            uiOverrides,
+                            onProgress,
+                            onContractStatusUpdated,
+                            onBatchPreAnalyzed,
+                            token)
+                        .ConfigureAwait(false);
+                }
+
+                int totalItems = preAnalysis.TotalCount;
+                onBatchProgress?.Invoke(
+                    new BatchProgressInfo
+                    {
+                        CurrentItem = 0,
+                        TotalItems = totalItems,
+                        Status = "STARTING"
+                    });
+
+                var alreadyActiveRows = preAnalysis.Rows
+                    .Where(r => r.ExecutionGroup == BatchExecutionGroup.AlreadyActive)
+                    .ToList();
+                var blockedRows = preAnalysis.Rows
+                    .Where(r => r.ExecutionGroup == BatchExecutionGroup.BlockedOrInvalid)
+                    .ToList();
+                var immediateC05BrokerRows = preAnalysis.Rows
+                    .Where(r => r.ExecutionGroup == BatchExecutionGroup.BrokerZeroPreD0ImmediateQueue)
+                    .ToList();
+                var priorityC01BrokerRows = preAnalysis.Rows
+                    .Where(r => r.ExecutionGroup == BatchExecutionGroup.BrokerWithPreD0Priority)
+                    .ToList();
+                var bankContinuousRows = preAnalysis.Rows
+                    .Where(r => r.ExecutionGroup == BatchExecutionGroup.BankContinuousExecution)
+                    .ToList();
+
+                // Comptabilisation immédiate des lignes déjà actives ou bloquées dès la Sous-phase A
+                foreach (BatchPreAnalyzedRow activeRow in alreadyActiveRows)
+                {
+                    token.ThrowIfCancellationRequested();
+                    ContractActivationTrace trace = activeRow.Trace;
+                    trace.EndTime = DateTime.Now;
+                    trace.FinalStatus = "ALREADY_ACTIVE";
+                    trace.LifecycleState = ContractExecutionLifecycleState.AlreadyActive;
+                    traces.Add(trace);
+
+                    Interlocked.Increment(ref alreadyActiveCount);
+                    int done = Interlocked.Increment(ref processedItems);
+                    onContractStatusUpdated?.Invoke(trace);
+                    onContractCompleted?.Invoke(trace);
+                    ReportBatchProgress(onBatchProgress, trace, done, totalItems);
+                    onProgress?.Invoke(
+                        $"[{done}/{totalItems}] Excel Row #{trace.RowNum} Déjà actif en LISA : {trace.ResolvedContract}.");
+                }
+
+                foreach (BatchPreAnalyzedRow blockedRow in blockedRows)
+                {
+                    token.ThrowIfCancellationRequested();
+                    ContractActivationTrace trace = blockedRow.Trace;
+                    trace.EndTime = DateTime.Now;
+                    trace.FinalStatus = "FAILED";
+                    trace.LifecycleState = ContractExecutionLifecycleState.Failed;
+                    traces.Add(trace);
+
+                    Interlocked.Increment(ref errorCount);
+                    int done = Interlocked.Increment(ref processedItems);
+                    onContractStatusUpdated?.Invoke(trace);
+                    onContractCompleted?.Invoke(trace);
+                    ReportBatchProgress(onBatchProgress, trace, done, totalItems);
+                    onProgress?.Invoke(
+                        $"[{done}/{totalItems}] Excel Row #{trace.RowNum} Bloqué au pré-contrôle SQL ({trace.RawInput}) : {trace.FailureReason}");
+                }
+
+                // =========================================================================
+                // SOUS-PHASE B — ÉTAPE 1 : Contrats C05 Broker (0 JCL pré-D0, zéro attente Mainframe)
+                // =========================================================================
+                if (immediateC05BrokerRows.Count > 0)
+                {
+                    onProgress?.Invoke(
+                        $"[SOUS-PHASE B.1] Mise en file Broker immédiate de {immediateC05BrokerRows.Count} contrat(s) C05 Broker (0 JCL pré-D0)...");
+
+                    foreach (BatchPreAnalyzedRow c05BrokerRow in immediateC05BrokerRows)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        await ExecutePreAnalyzedRowAsync(
+                                c05BrokerRow,
+                                normalizedEnvironment,
+                                environmentSuffix,
+                                effectiveCus,
+                                skipPrime,
+                                username,
+                                password,
+                                defaultBranch23Funds,
+                                jobSelection,
+                                manualPaymentOverride && inputMode.AllowsManualOverrides(),
+                                totalItems,
+                                mainframeSemaphore: null, // Zéro attente sémaphore Mainframe
+                                traces,
+                                () => Interlocked.Increment(ref processedItems),
+                                () => Volatile.Read(ref processedItems),
+                                () => Interlocked.Increment(ref successCount),
+                                () => Interlocked.Increment(ref alreadyActiveCount),
+                                () => Interlocked.Increment(ref pausedBrokerCount),
+                                () => Interlocked.Increment(ref errorCount),
+                                onProgress,
+                                onContractCompleted,
+                                onBatchProgress,
+                                onContractStatusUpdated,
+                                onBrokerQueueUpdated,
+                                token)
+                            .ConfigureAwait(false);
+                    }
+                }
+
+                // =========================================================================
+                // AUTHENTIFICATION ESCWA UNIQUE (uniquement si au moins 1 contrat requiert des JCL Mainframe)
+                // =========================================================================
+                bool needsMainframeSession =
+                    priorityC01BrokerRows.Count > 0 ||
+                    bankContinuousRows.Any(r => r.JclDecision.EffectiveSelection.HasAnyStep);
+
+                if (needsMainframeSession)
+                {
+                    if (string.IsNullOrWhiteSpace(username))
+                    {
+                        throw new ArgumentException("The Mainframe username is required to submit JCL jobs.", nameof(username));
+                    }
+
+                    bool shouldPreloadFundsJcl =
+                        markAllAsBranch23 || preAnalysis.AnyRequiresFundsTemplatesInPass1;
+
+                    onProgress?.Invoke("Authenticating with Mainframe ESCWA and preloading JCL templates...");
+
+                    await AuthenticateAndPreloadAsync(
+                            normalizedEnvironment,
+                            username,
+                            password,
+                            shouldPreloadFundsJcl,
+                            onProgress,
+                            token)
+                        .ConfigureAwait(false);
+                }
+
+                using var mainframeSemaphore = new SemaphoreSlim(
+                    MaximumConcurrentMainframeExecutions,
+                    MaximumConcurrentMainframeExecutions);
+
+                // =========================================================================
+                // SOUS-PHASE B — ÉTAPE 2 : Priorité Mainframe aux C01 Broker (ADDPRCT -> LVPP06U -> LVPG22U)
+                // =========================================================================
+                if (priorityC01BrokerRows.Count > 0)
+                {
+                    onProgress?.Invoke(
+                        $"[SOUS-PHASE B.2] Exécution prioritaire pré-D0 de {priorityC01BrokerRows.Count} contrat(s) C01 Broker (ADDPRCT -> LVPP06U -> LVPG22U)...");
+
+                    foreach (BatchPreAnalyzedRow c01BrokerRow in priorityC01BrokerRows)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        await ExecutePreAnalyzedRowAsync(
+                                c01BrokerRow,
+                                normalizedEnvironment,
+                                environmentSuffix,
+                                effectiveCus,
+                                skipPrime,
+                                username,
+                                password,
+                                defaultBranch23Funds,
+                                jobSelection,
+                                manualPaymentOverride && inputMode.AllowsManualOverrides(),
+                                totalItems,
+                                mainframeSemaphore,
+                                traces,
+                                () => Interlocked.Increment(ref processedItems),
+                                () => Volatile.Read(ref processedItems),
+                                () => Interlocked.Increment(ref successCount),
+                                () => Interlocked.Increment(ref alreadyActiveCount),
+                                () => Interlocked.Increment(ref pausedBrokerCount),
+                                () => Interlocked.Increment(ref errorCount),
+                                onProgress,
+                                onContractCompleted,
+                                onBatchProgress,
+                                onContractStatusUpdated,
+                                onBrokerQueueUpdated,
+                                token)
+                            .ConfigureAwait(false);
+                    }
+
+                    if (pausedBrokerCount > 0)
+                    {
+                        onProgress?.Invoke(
+                            $"[FILE BROKER PRÊTE] {pausedBrokerCount} contrat(s) Broker en attente d'activation manuelle Web sont disponibles à la copie ({environmentSuffix}).");
+                    }
+                }
+
+                // =========================================================================
+                // SOUS-PHASE B — ÉTAPE 3 : Exécution continue sans interruption des contrats Banque
+                // =========================================================================
+                if (bankContinuousRows.Count > 0)
+                {
+                    onProgress?.Invoke(
+                        $"[SOUS-PHASE B.3] Exécution complète de bout en bout de {bankContinuousRows.Count} contrat(s) Banque...");
+
+                    foreach (BatchPreAnalyzedRow bankRow in bankContinuousRows)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        await ExecutePreAnalyzedRowAsync(
+                                bankRow,
+                                normalizedEnvironment,
+                                environmentSuffix,
+                                effectiveCus,
+                                skipPrime,
+                                username,
+                                password,
+                                defaultBranch23Funds,
+                                jobSelection,
+                                manualPaymentOverride && inputMode.AllowsManualOverrides(),
+                                totalItems,
+                                mainframeSemaphore,
+                                traces,
+                                () => Interlocked.Increment(ref processedItems),
+                                () => Volatile.Read(ref processedItems),
+                                () => Interlocked.Increment(ref successCount),
+                                () => Interlocked.Increment(ref alreadyActiveCount),
+                                () => Interlocked.Increment(ref pausedBrokerCount),
+                                () => Interlocked.Increment(ref errorCount),
+                                onProgress,
+                                onContractCompleted,
+                                onBatchProgress,
+                                onContractStatusUpdated,
+                                onBrokerQueueUpdated,
+                                token)
+                            .ConfigureAwait(false);
+                    }
+                }
+
                 onProgress?.Invoke("All batch items were processed. Generating the diagnostic report.");
             }
             catch (OperationCanceledException)
@@ -177,6 +488,10 @@ namespace AutoActivator.Services
 
             List<ContractActivationTrace> orderedTraces =
                 traces.OrderBy(trace => trace.RowNum).ToList();
+
+            string effectiveDefaultProcessDisplay = inputMode == ActivationInputMode.SqlAutocomplete
+                ? "Auto SQL (strict per-row)"
+                : DisplayValue(channel);
 
             string reportPath = BuildReportPath(
                 outputDir,
@@ -193,14 +508,15 @@ namespace AutoActivator.Services
                         batchStopwatch.ElapsedMilliseconds,
                         skipPrime,
                         normalizedEnvironment,
-                        channel,
-                        cus,
+                        effectiveDefaultProcessDisplay,
+                        effectiveCus,
                         bucp,
                         cmdpmt,
                         orderedTraces,
                         batchCancelled || token.IsCancellationRequested,
                         successCount,
                         alreadyActiveCount,
+                        pausedBrokerCount,
                         errorCount,
                         inputMode)
                     .ConfigureAwait(false);
@@ -219,14 +535,15 @@ namespace AutoActivator.Services
                         batchStopwatch.ElapsedMilliseconds,
                         skipPrime,
                         normalizedEnvironment,
-                        channel,
-                        cus,
+                        effectiveDefaultProcessDisplay,
+                        effectiveCus,
                         bucp,
                         cmdpmt,
                         orderedTraces,
                         batchCancelled || token.IsCancellationRequested,
                         successCount,
                         alreadyActiveCount,
+                        pausedBrokerCount,
                         errorCount,
                         inputMode)
                     .ConfigureAwait(false);
@@ -248,13 +565,410 @@ namespace AutoActivator.Services
                     token);
             }
 
-            return (successCount, alreadyActiveCount, errorCount, reportPath);
+            return (successCount, alreadyActiveCount, pausedBrokerCount, errorCount, reportPath);
         }
 
-        private async Task ProcessBatchItemAsync(
+        /// <summary>
+        /// Passe 2 : Relance groupée des contrats Broker après leur activation manuelle sur la page Web externe.
+        /// - Bloque immédiatement toute tentative d'exécution croisée D000 / Q000.
+        /// - Ouvre une seule session ESCWA pour le lot de reprise.
+        /// - Exécute chaque contrat en phase BrokerResumeFromD0 (LI1J04D0 -> LI1J04D2 -> garde-fou SCNTT0 -> et VNI/LVDQ si Avec Fonds)
+        ///   en fusionnant les étapes Passe 2 à la suite des étapes pré-D0 de Passe 1.
+        /// - RÈGLE DE RÉTENTION CRITIQUE : ne retire de pending_broker_queue.json QUE les contrats confirmés ACTIVÉ (SUCCESS)
+        ///   ou DÉJÀ ACTIF (ALREADY_ACTIVE). Conserve tout contrat en MISSING_IN_SCNTT0_AFTER_D2 ou en erreur JCL/SQL/réseau.
+        /// </summary>
+        public async Task<(
+            int successCount,
+            int alreadyActiveCount,
+            int missingInScnttCount,
+            int errorCount,
+            int retainedInQueueCount,
+            string reportPath)> ResumePendingBrokersAsync(
+                IReadOnlyList<PendingBrokerActivationItem> itemsToResume,
+                string targetEnvironment,
+                string username,
+                string password,
+                string outputDir,
+                Action<string>? onProgress,
+                CancellationToken token,
+                string? cusOverride = null,
+                ActivationJobSelection? jobSelectionOverride = null,
+                Action<ContractActivationTrace>? onContractCompleted = null,
+                Action<BatchProgressInfo>? onBatchProgress = null,
+                Action<ContractActivationTrace>? onContractStatusUpdated = null,
+                Action<IReadOnlyList<PendingBrokerActivationItem>>? onBrokerQueueUpdated = null,
+                Action<string>? onReportSaved = null)
+        {
+            ArgumentNullException.ThrowIfNull(itemsToResume);
+            if (string.IsNullOrWhiteSpace(targetEnvironment))
+            {
+                throw new ArgumentException("Target environment is required.", nameof(targetEnvironment));
+            }
+            if (string.IsNullOrWhiteSpace(username))
+            {
+                throw new ArgumentException("Mainframe username is required.", nameof(username));
+            }
+            if (string.IsNullOrWhiteSpace(outputDir))
+            {
+                throw new ArgumentException("Output directory is required.", nameof(outputDir));
+            }
+
+            string normalizedTargetEnv = Settings.NormalizeEnvironmentSuffix(targetEnvironment);
+            string shortEnv = Settings.NormalizeShortEnvironment(normalizedTargetEnv);
+
+            // Règle 2 : Isolation stricte D000 vs Q000 avant toute ouverture de session ESCWA
+            BrokerPendingQueueService.EnsureEnvironmentIsolation(itemsToResume, normalizedTargetEnv);
+
+            List<PendingBrokerActivationItem> distinctItems = itemsToResume
+                .GroupBy(i => i.QueueKey, StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.First())
+                .ToList();
+
+            if (distinctItems.Count == 0)
+            {
+                throw new InvalidOperationException(
+                    $"Aucun contrat Broker en attente sélectionné pour la reprise sur {normalizedTargetEnv}.");
+            }
+
+            ServicePointManager.DefaultConnectionLimit = 500;
+            ServicePointManager.Expect100Continue = false;
+
+            var resumeStopwatch = Stopwatch.StartNew();
+            DateTime resumeStartTime = DateTime.Now;
+
+            int successCount = 0;
+            int alreadyActiveCount = 0;
+            int missingInScnttCount = 0;
+            int errorCount = 0;
+            int retainedInQueueCount = 0;
+            int processedItems = 0;
+            bool resumeCancelled = false;
+
+            var traces = new List<ContractActivationTrace>(distinctItems.Count);
+            int totalItems = distinctItems.Count;
+
+            onBatchProgress?.Invoke(
+                new BatchProgressInfo
+                {
+                    CurrentItem = 0,
+                    TotalItems = totalItems,
+                    Status = "STARTING"
+                });
+
+            try
+            {
+                // Règle 3 : Pré-contrôle SQL non destructif optionnel avant soumission de LI1J04D0
+                foreach (PendingBrokerActivationItem item in distinctItems)
+                {
+                    token.ThrowIfCancellationRequested();
+                    BrokerWebPreCheckResult preCheck = await _brokerPreChecker
+                        .CheckBeforeResumeAsync(
+                            item.DemandId,
+                            item.UconId,
+                            item.ContractFormatted372,
+                            token)
+                        .ConfigureAwait(false);
+
+                    if (preCheck.Status == BrokerWebPreCheckStatus.WarningNotConfirmed)
+                    {
+                        onProgress?.Invoke(
+                            $"[PRÉ-CHECK BROKER {item.ContractFormatted372}] Avertissement : {preCheck.Detail}");
+                    }
+                }
+
+                bool anyRequiresFunds = distinctItems.Any(i => i.ProductCategory.RequiresFundsAndVniJobs());
+                onProgress?.Invoke(
+                    $"[PASSE 2 BROKER {normalizedTargetEnv}] Connexion ESCWA unique pour relancer {totalItems} contrat(s) à partir de LI1J04D0...");
+
+                await AuthenticateAndPreloadAsync(
+                        shortEnv,
+                        username,
+                        password,
+                        preloadBranch23: anyRequiresFunds,
+                        onProgress,
+                        token)
+                    .ConfigureAwait(false);
+
+                using var mainframeSemaphore = new SemaphoreSlim(
+                    MaximumConcurrentMainframeExecutions,
+                    MaximumConcurrentMainframeExecutions);
+
+                for (int idx = 0; idx < distinctItems.Count; idx++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    PendingBrokerActivationItem item = distinctItems[idx];
+                    var itemStopwatch = Stopwatch.StartNew();
+
+                    string effectiveCus = !string.IsNullOrWhiteSpace(cusOverride)
+                        ? cusOverride.Trim().ToUpperInvariant()
+                        : (string.IsNullOrWhiteSpace(item.Cus) ? "MDEEM" : item.Cus.Trim().ToUpperInvariant());
+
+                    ContractActivationTrace trace = CreatePass2TraceFromQueueItem(
+                        item,
+                        idx + 1,
+                        shortEnv,
+                        effectiveCus,
+                        username);
+
+                    onContractStatusUpdated?.Invoke(trace);
+
+                    bool requiresFunds = item.ProductCategory.RequiresFundsAndVniJobs();
+                    ActivationJobSelection effectiveResumeSelection = jobSelectionOverride != null
+                        ? jobSelectionOverride.Clone()
+                        : ActivationJobSelection.ForBrokerResumeFromD0(
+                            includeFundsAndVni: requiresFunds,
+                            includeOptionalPe01: requiresFunds && item.RequestedLvd1Pe01);
+
+                    IBranch23FundSource? fundSource = requiresFunds && item.ResolvedFunds.Count > 0
+                        ? new ConfiguredBranch23FundSource(item.ResolvedFunds)
+                        : null;
+
+                    try
+                    {
+                        await mainframeSemaphore.WaitAsync(token).ConfigureAwait(false);
+                        try
+                        {
+                            ReportBatchProgress(
+                                onBatchProgress,
+                                trace,
+                                processedItems,
+                                totalItems,
+                                statusOverride: "RUNNING (PASSE 2 D0->D2)");
+
+                            onProgress?.Invoke(
+                                $"[PASSE 2 {idx + 1}/{totalItems}] Reprise Broker {trace.ResolvedContract} ({trace.JclContract}) — " +
+                                $"{trace.CategoryDisplay} (Tentative #{item.ResumeAttemptCount + 1}).");
+
+                            await _dataService
+                                .ExecuteActivationSequenceAsync(
+                                    trace.JclContract,
+                                    trace.RawPremium,
+                                    shortEnv,
+                                    effectiveCus,
+                                    trace.Bucp,
+                                    trace.Cmdpmt,
+                                    trace.ProcessCode,
+                                    skipPrime: false,
+                                    skipLogon: true,
+                                    username,
+                                    password,
+                                    message =>
+                                    {
+                                        onProgress?.Invoke($"{trace.ResolvedContract}: {message}");
+                                        onContractStatusUpdated?.Invoke(trace);
+                                        int expectedSteps = trace.Steps.Count + (requiresFunds ? 4 : 2);
+                                        int doneSteps = trace.Steps.Count(s => s.IsSuccess || s.IsSkipped || s.Status == "CompleteRc8");
+                                        double fraction = Math.Clamp((doneSteps + 0.35) / Math.Max(2.0, expectedSteps + 1.0), 0.05, 0.95);
+                                        ReportBatchProgress(
+                                            onBatchProgress,
+                                            trace,
+                                            processedItems,
+                                            totalItems,
+                                            statusOverride: message,
+                                            intraItemFraction: fraction);
+                                    },
+                                    token,
+                                    trace,
+                                    isBranch23: requiresFunds,
+                                    branch23FundSource: fundSource,
+                                    branch23ActivationOnly: Settings.Branch23Activation.Branch23ActivationOnly,
+                                    jobSelection: effectiveResumeSelection,
+                                    manualPaymentOverride: false,
+                                    executionPhase: ActivationExecutionPhase.BrokerResumeFromD0)
+                                .ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            mainframeSemaphore.Release();
+                        }
+
+                        itemStopwatch.Stop();
+                        trace.EndTime = DateTime.Now;
+                        trace.TotalDurationMs = itemStopwatch.ElapsedMilliseconds;
+
+                        if (!string.Equals(trace.FinalStatus, "PENDING_ASYNC_LISA_CREATION", StringComparison.OrdinalIgnoreCase))
+                        {
+                            trace.FinalStatus = "SUCCESS";
+                            trace.LifecycleState = ContractExecutionLifecycleState.CompletedSuccess;
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        itemStopwatch.Stop();
+                        trace.EndTime = DateTime.Now;
+                        trace.TotalDurationMs = itemStopwatch.ElapsedMilliseconds;
+                        trace.FinalStatus = "CANCELLED";
+                        trace.LifecycleState = ContractExecutionLifecycleState.Cancelled;
+                        trace.FailureStage = "USER_CANCELLED";
+                        trace.FailureReason = "Broker Pass 2 resume was cancelled by the user.";
+
+                        BrokerQueueRetentionResult cancelRetention = await _brokerQueueService
+                            .ApplyPass2OutcomeAsync(item.QueueKey, trace, CancellationToken.None)
+                            .ConfigureAwait(false);
+                        if (!cancelRetention.RemovedFromQueue)
+                        {
+                            retainedInQueueCount++;
+                        }
+
+                        traces.Add(trace);
+                        onContractStatusUpdated?.Invoke(trace);
+                        onContractCompleted?.Invoke(trace);
+                        await NotifyBrokerQueueSnapshotAsync(normalizedTargetEnv, onBrokerQueueUpdated, CancellationToken.None)
+                            .ConfigureAwait(false);
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        itemStopwatch.Stop();
+                        trace.EndTime = DateTime.Now;
+                        trace.TotalDurationMs = itemStopwatch.ElapsedMilliseconds;
+
+                        if (string.Equals(ex.Message, "ALREADY_ACTIVE", StringComparison.Ordinal))
+                        {
+                            trace.FinalStatus = "ALREADY_ACTIVE";
+                            trace.LifecycleState = ContractExecutionLifecycleState.AlreadyActive;
+                        }
+                        else if (trace.IsMissingInScnttAfterD2 ||
+                                 ex.Message.Contains("Absent de SCNTT0 après D2", StringComparison.OrdinalIgnoreCase))
+                        {
+                            trace.FinalStatus = "MISSING_IN_SCNTT0_AFTER_D2";
+                            trace.LifecycleState = ContractExecutionLifecycleState.MissingInScnttAfterD2;
+                            trace.FailureStage = "MISSING_IN_SCNTT0_AFTER_D2";
+                            trace.FailureReason = "Absent de SCNTT0 après D2 — vérifier l'activation Web";
+                        }
+                        else
+                        {
+                            trace.FinalStatus = "FAILED";
+                            trace.LifecycleState = ContractExecutionLifecycleState.Failed;
+                            if (string.IsNullOrWhiteSpace(trace.FailureStage) || trace.FailureStage == "NONE")
+                            {
+                                trace.FailureStage = "BROKER_RESUME_PASS2";
+                            }
+                            if (string.IsNullOrWhiteSpace(trace.FailureReason))
+                            {
+                                trace.FailureReason = ex.Message;
+                            }
+                        }
+                    }
+
+                    // Application stricte de la règle de rétention intelligente
+                    BrokerQueueRetentionResult retention = await _brokerQueueService
+                        .ApplyPass2OutcomeAsync(item.QueueKey, trace, CancellationToken.None)
+                        .ConfigureAwait(false);
+
+                    if (!retention.RemovedFromQueue)
+                    {
+                        retainedInQueueCount++;
+                    }
+
+                    if (string.Equals(trace.FinalStatus, "SUCCESS", StringComparison.OrdinalIgnoreCase))
+                    {
+                        successCount++;
+                    }
+                    else if (string.Equals(trace.FinalStatus, "ALREADY_ACTIVE", StringComparison.OrdinalIgnoreCase))
+                    {
+                        alreadyActiveCount++;
+                    }
+                    else if (trace.IsMissingInScnttAfterD2)
+                    {
+                        missingInScnttCount++;
+                        errorCount++;
+                    }
+                    else
+                    {
+                        errorCount++;
+                    }
+
+                    processedItems++;
+                    traces.Add(trace);
+                    onContractStatusUpdated?.Invoke(trace);
+                    onContractCompleted?.Invoke(trace);
+                    ReportBatchProgress(onBatchProgress, trace, processedItems, totalItems);
+
+                    await NotifyBrokerQueueSnapshotAsync(normalizedTargetEnv, onBrokerQueueUpdated, CancellationToken.None)
+                        .ConfigureAwait(false);
+
+                    onProgress?.Invoke(
+                        $"[PASSE 2 {processedItems}/{totalItems}] {trace.ResolvedContract} -> {trace.FinalStatus} " +
+                        $"({(retention.RemovedFromQueue ? "retiré de la file Broker" : "CONSERVÉ dans la file Broker : " + retention.Diagnostic)}).");
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                resumeCancelled = true;
+                onProgress?.Invoke("Reprise Broker annulée. Génération du rapport partiel...");
+            }
+
+            resumeStopwatch.Stop();
+            Directory.CreateDirectory(outputDir);
+
+            string resumeReportPath = BuildBrokerResumeReportPath(
+                outputDir,
+                resumeCancelled || token.IsCancellationRequested);
+
+            try
+            {
+                await WriteBrokerResumeReportAsync(
+                        resumeReportPath,
+                        resumeStartTime,
+                        resumeStopwatch.ElapsedMilliseconds,
+                        shortEnv,
+                        cusOverride ?? "Par contrat",
+                        traces,
+                        resumeCancelled || token.IsCancellationRequested,
+                        successCount,
+                        alreadyActiveCount,
+                        missingInScnttCount,
+                        errorCount,
+                        retainedInQueueCount)
+                    .ConfigureAwait(false);
+            }
+            catch (IOException)
+            {
+                resumeReportPath = BuildBrokerResumeReportPath(
+                    outputDir,
+                    resumeCancelled || token.IsCancellationRequested,
+                    includeUniqueSuffix: true);
+
+                await WriteBrokerResumeReportAsync(
+                        resumeReportPath,
+                        resumeStartTime,
+                        resumeStopwatch.ElapsedMilliseconds,
+                        shortEnv,
+                        cusOverride ?? "Par contrat",
+                        traces,
+                        resumeCancelled || token.IsCancellationRequested,
+                        successCount,
+                        alreadyActiveCount,
+                        missingInScnttCount,
+                        errorCount,
+                        retainedInQueueCount)
+                    .ConfigureAwait(false);
+            }
+
+            LastGeneratedReportPath = resumeReportPath;
+            onReportSaved?.Invoke(resumeReportPath);
+            onProgress?.Invoke($"Broker Pass 2 report generated: {resumeReportPath}");
+
+            if (resumeCancelled || token.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(
+                    $"Broker resume was cancelled. Partial report saved at '{resumeReportPath}'.",
+                    token);
+            }
+
+            return (
+                successCount,
+                alreadyActiveCount,
+                missingInScnttCount,
+                errorCount,
+                retainedInQueueCount,
+                resumeReportPath);
+        }
+
+        private async Task<BatchPreAnalyzedRow> PreAnalyzeSingleRowInternalAsync(
             BatchInputItem item,
-            bool isDemandId,
-            string environment,
+            string shortEnvironment,
             string environmentSuffix,
             string cus,
             string bucp,
@@ -262,314 +976,393 @@ namespace AutoActivator.Services
             string defaultProcess,
             bool skipPrime,
             string username,
-            string password,
             bool markAllAsBranch23,
-            string? defaultBranch23Funds,
             ActivationInputMode inputMode,
             ActivationJobSelection? jobSelection,
-            bool manualPaymentOverride,
             IReadOnlyDictionary<string, string>? uiOverrides,
-            int totalItems,
             SemaphoreSlim databaseSemaphore,
-            SemaphoreSlim mainframeSemaphore,
+            Action<string>? onProgress,
+            Action<ContractActivationTrace>? onContractStatusUpdated,
+            CancellationToken token)
+        {
+            var rowStopwatch = Stopwatch.StartNew();
+            bool itemIsDemandId = ExcelHelper.IsDemandIdInput(item.RawInput);
+
+            IReadOnlyDictionary<string, string> effectiveOverrides = BuildEffectiveItemOverrides(
+                inputMode,
+                bucp,
+                cmdpmt,
+                defaultProcess,
+                uiOverrides,
+                item.Overrides);
+
+            ContractActivationTrace trace = CreateInitialTrace(
+                item,
+                itemIsDemandId,
+                shortEnvironment,
+                cus,
+                effectiveOverrides.TryGetValue("BUCP", out string? ovBucp) ? ovBucp : string.Empty,
+                effectiveOverrides.TryGetValue("CMDPMT", out string? ovCmd) ? ovCmd : string.Empty,
+                effectiveOverrides.TryGetValue("PROCESS", out string? ovProc) ? ovProc : string.Empty,
+                skipPrime,
+                username);
+
+            trace.LifecycleState = ContractExecutionLifecycleState.PreAnalyzing;
+            onContractStatusUpdated?.Invoke(trace);
+
+            ActivationLookupResult lookup = new() { RawInput = item.RawInput, IsDemandId = itemIsDemandId };
+            PreActivationRoutingInfo? routing = null;
+            AutomaticActivationPlan? automaticPlan = null;
+
+            await databaseSemaphore.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                lookup = await _dataService
+                    .ResolveContractForActivationAsync(
+                        item.RawInput,
+                        itemIsDemandId,
+                        environmentSuffix,
+                        token)
+                    .ConfigureAwait(false);
+
+                bool lookupAlreadyComplete =
+                    lookup.FoundInElia &&
+                    !string.IsNullOrWhiteSpace(lookup.ContractNumber) &&
+                    !string.IsNullOrWhiteSpace(lookup.ProcessCode) &&
+                    !string.IsNullOrWhiteSpace(lookup.ChannelCode) &&
+                    (lookup.PaymentDate.HasValue ||
+                     lookup.FirstPaymentDate.HasValue ||
+                     lookup.ContractStartDate.HasValue ||
+                     lookup.DemandCreationDate.HasValue);
+
+                string demandCandidate = lookup.IsDemandId ? item.RawInput : lookup.DemandId;
+                if (!lookupAlreadyComplete &&
+                    !string.IsNullOrWhiteSpace(demandCandidate) &&
+                    !string.Equals(demandCandidate, "N/A", StringComparison.OrdinalIgnoreCase) &&
+                    long.TryParse(demandCandidate, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+                {
+                    routing = await TryResolveRoutingAsync(
+                            demandCandidate,
+                            environmentSuffix,
+                            onProgress,
+                            token)
+                        .ConfigureAwait(false);
+                }
+
+                bool forceBr23ForPlan = item.Branch23Override ?? markAllAsBranch23;
+
+                automaticPlan = await _dataService
+                    .ResolveAutomaticActivationPlanAsync(
+                        item.RawInput,
+                        lookup.IsDemandId,
+                        environmentSuffix,
+                        cus,
+                        forceBr23ForPlan,
+                        inputMode,
+                        effectiveOverrides,
+                        token,
+                        lookup,
+                        routing)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                rowStopwatch.Stop();
+                trace.TotalDurationMs = rowStopwatch.ElapsedMilliseconds;
+                trace.FinalStatus = "FAILED";
+                trace.LifecycleState = ContractExecutionLifecycleState.Failed;
+                trace.FailureStage = "PRE_ANALYSIS_SQL_EXCEPTION";
+                trace.FailureReason = ex.Message;
+
+                return new BatchPreAnalyzedRow
+                {
+                    RowNumber = item.RowNumber,
+                    RawInput = item.RawInput,
+                    TestId = item.TestId,
+                    IsDemandId = itemIsDemandId,
+                    Environment = environmentSuffix,
+                    Lookup = lookup,
+                    Routing = routing,
+                    Plan = null,
+                    ExecutionGroup = BatchExecutionGroup.BlockedOrInvalid,
+                    Trace = trace,
+                    Branch23Override = item.Branch23Override,
+                    CategoryOverride = item.CategoryOverride,
+                    RowFunds = item.Funds,
+                    EffectiveOverrides = effectiveOverrides,
+                    BlockingReason = ex.Message
+                };
+            }
+            finally
+            {
+                databaseSemaphore.Release();
+            }
+
+            PopulateTraceFromLookup(trace, lookup);
+            if (routing != null)
+            {
+                AppendRoutingInformation(trace, routing);
+            }
+
+            if (automaticPlan != null)
+            {
+                ApplyAutomaticPlanToTrace(trace, automaticPlan);
+            }
+
+            // Surcharge de catégorie issue d'une colonne Excel optionnelle uniquement si autorisée ou si catégorie SQL inconnue
+            if (item.CategoryOverride.HasValue &&
+                (inputMode.AllowsManualOverrides() || trace.ProductCategory == ContractProductCategory.Unknown))
+            {
+                trace.ProductCategory = item.CategoryOverride.Value;
+                trace.IsBranch23 = item.CategoryOverride.Value.RequiresFundsAndVniJobs();
+                if (item.CategoryOverride.Value.IsC05() && string.IsNullOrWhiteSpace(trace.ProcessCode))
+                {
+                    trace.ProcessCode = "C05";
+                    trace.Channel = "C05";
+                }
+            }
+
+            string effectiveProcess = !string.IsNullOrWhiteSpace(trace.ProcessCode)
+                ? trace.ProcessCode
+                : trace.Channel;
+
+            DistributionChannel distributionChannel = trace.DistributionChannel;
+            bool alreadyActive = automaticPlan?.IsAlreadyActive == true || lookup.IsActiveInLisa;
+
+            JclRoutingDecision jclDecision = JclRoutingPolicyService.Default.Resolve(
+                productCategory: trace.ProductCategory,
+                distributionChannel: distributionChannel,
+                executionPhase: skipPrime
+                    ? ActivationExecutionPhase.SkipPrimeReplay
+                    : ActivationExecutionPhase.StandardOrMixedPass,
+                processCode: effectiveProcess,
+                productCode: trace.ProductCode,
+                activeFundFeatureCount: trace.FundFeatureCount,
+                resolvedFunds: trace.Branch23Funds,
+                requestedSelection: jobSelection,
+                skipPrime: skipPrime,
+                branch23ActivationOnly: Settings.Branch23Activation.Branch23ActivationOnly,
+                forceWithFunds: (item.Branch23Override ?? markAllAsBranch23) && !ContractProfileClassifier.IsC05Process(effectiveProcess),
+                isAlreadyActiveInLisa: alreadyActive);
+
+            trace.ProductCategory = jclDecision.ProductCategory;
+            trace.IsBranch23 = jclDecision.ProductCategory.RequiresFundsAndVniJobs();
+            trace.PlannedJclSummary = jclDecision.PlannedSequenceSummary;
+            trace.NextPlannedJcl = jclDecision.NextPlannedJcl;
+            trace.DeferredBrokerPostWebSteps = jclDecision.DeferredBrokerPostWebSteps;
+
+            bool onlyRunningPostActivationBranch23Steps =
+                trace.IsBranch23 &&
+                jobSelection != null &&
+                !jobSelection.RequiresPremelia &&
+                jobSelection.HasAnyBranch23Step;
+
+            bool bypassPrimeAndActiveChecks =
+                skipPrime ||
+                onlyRunningPostActivationBranch23Steps ||
+                (jobSelection != null && !jobSelection.RunAddPrct && !jobSelection.UseSqlPrctInsert);
+
+            // 1. Contrat déjà actif en LISA
+            if (alreadyActive && !bypassPrimeAndActiveChecks)
+            {
+                rowStopwatch.Stop();
+                trace.TotalDurationMs = rowStopwatch.ElapsedMilliseconds;
+                trace.LifecycleState = ContractExecutionLifecycleState.AlreadyActive;
+                trace.FinalStatus = "ALREADY_ACTIVE";
+                trace.NextPlannedJcl = "-";
+
+                return new BatchPreAnalyzedRow
+                {
+                    RowNumber = item.RowNumber,
+                    RawInput = item.RawInput,
+                    TestId = item.TestId,
+                    IsDemandId = lookup.IsDemandId,
+                    Environment = environmentSuffix,
+                    Lookup = lookup,
+                    Routing = routing,
+                    Plan = automaticPlan,
+                    JclDecision = jclDecision,
+                    ExecutionGroup = BatchExecutionGroup.AlreadyActive,
+                    Trace = trace,
+                    Branch23Override = item.Branch23Override,
+                    CategoryOverride = item.CategoryOverride,
+                    RowFunds = item.Funds,
+                    EffectiveOverrides = effectiveOverrides
+                };
+            }
+
+            // 2. Validation complète ELIA / NO_CNT / Plan / Prime
+            if (!ValidateLookupForActivation(item, lookup.IsDemandId, shortEnvironment, lookup, routing, trace))
+            {
+                rowStopwatch.Stop();
+                trace.TotalDurationMs = rowStopwatch.ElapsedMilliseconds;
+                trace.LifecycleState = ContractExecutionLifecycleState.Failed;
+                return CreateBlockedRow(item, lookup, routing, automaticPlan, jclDecision, trace, environmentSuffix, effectiveOverrides);
+            }
+
+            if (automaticPlan != null)
+            {
+                IReadOnlyList<ActivationPlanIssue> blockingIssues = automaticPlan
+                    .Validate()
+                    .Where(issue => issue.IsBlocking &&
+                                    !(bypassPrimeAndActiveChecks &&
+                                      (issue.Code == "ALREADY_ACTIVE" ||
+                                       issue.Code == "PREMIUM_NOT_POSITIVE" ||
+                                       issue.Code == "PREMIUM_CANDIDATE_COUNT_INVALID" ||
+                                       issue.Code == "MULTIPLE_EXISTING_RECEIPTS" ||
+                                       issue.Code == "PAYMENT_CANDIDATE_MISSING" ||
+                                       issue.Code == "BUCP_MISSING" ||
+                                       issue.Code == "CMDPMT_MISSING" ||
+                                       issue.Code == "CHANNEL_NOT_SUPPORTED" ||
+                                       issue.Code == "INVALID_PAYMENT_PAIR")))
+                    .ToList();
+
+                if (blockingIssues.Count > 0)
+                {
+                    rowStopwatch.Stop();
+                    trace.TotalDurationMs = rowStopwatch.ElapsedMilliseconds;
+                    trace.FinalStatus = "FAILED";
+                    trace.LifecycleState = ContractExecutionLifecycleState.Failed;
+                    trace.FailureStage = "AUTOMATIC_PLAN_VALIDATION";
+                    trace.FailureReason = string.Join(
+                        " | ",
+                        blockingIssues.Select(issue => $"{issue.Code}: {issue.Message}"));
+                    return CreateBlockedRow(item, lookup, routing, automaticPlan, jclDecision, trace, environmentSuffix, effectiveOverrides);
+                }
+
+                if (!ContractNumberHelper.TryDeriveNoCnt(
+                        automaticPlan.MainframeContractNumber,
+                        allowTechnicalShortContract: true,
+                        out long verifiedBatchNoCnt,
+                        out _) ||
+                    verifiedBatchNoCnt <= 0)
+                {
+                    rowStopwatch.Stop();
+                    trace.TotalDurationMs = rowStopwatch.ElapsedMilliseconds;
+                    trace.FinalStatus = "FAILED";
+                    trace.LifecycleState = ContractExecutionLifecycleState.Failed;
+                    trace.FailureStage = "CONTRACT_NO_CNT_INVALID";
+                    trace.FailureReason =
+                        $"Sécurité minimale : NO_CNT LISA invalide ou non identifiable pour '{item.RawInput}'.";
+                    return CreateBlockedRow(item, lookup, routing, automaticPlan, jclDecision, trace, environmentSuffix, effectiveOverrides);
+                }
+            }
+
+            if (!HasPositivePremium(trace.RawPremium) &&
+                !skipPrime &&
+                !ContractProfileClassifier.IsC05Process(effectiveProcess))
+            {
+                rowStopwatch.Stop();
+                trace.TotalDurationMs = rowStopwatch.ElapsedMilliseconds;
+                ConfigurePremiumFailure(trace, lookup, shortEnvironment);
+                trace.LifecycleState = ContractExecutionLifecycleState.Failed;
+                return CreateBlockedRow(item, lookup, routing, automaticPlan, jclDecision, trace, environmentSuffix, effectiveOverrides);
+            }
+
+            // 3. Classification dans le groupe d'exécution prioritaire de Sous-phase B
+            BatchExecutionGroup group;
+            if (jclDecision.PauseBeforeD0ForBrokerWeb)
+            {
+                group = jclDecision.EffectiveSelection.HasAnyStep
+                    ? BatchExecutionGroup.BrokerWithPreD0Priority
+                    : BatchExecutionGroup.BrokerZeroPreD0ImmediateQueue;
+            }
+            else
+            {
+                group = BatchExecutionGroup.BankContinuousExecution;
+            }
+
+            rowStopwatch.Stop();
+            trace.DbLookupDurationMs = Math.Max(trace.DbLookupDurationMs, rowStopwatch.ElapsedMilliseconds);
+            trace.LifecycleState = ContractExecutionLifecycleState.Ready;
+            trace.FinalStatus = "READY";
+
+            onProgress?.Invoke(
+                $"Excel Row #{trace.RowNum} | Pré-analysé | Contrat={trace.ResolvedContract} | " +
+                $"Catégorie={trace.CategoryDisplay} | Canal={trace.DistributionChannel.ToChannelBadge()} | " +
+                $"Groupe={group} | Séquence={trace.PlannedJclSummary}");
+
+            return new BatchPreAnalyzedRow
+            {
+                RowNumber = item.RowNumber,
+                RawInput = item.RawInput,
+                TestId = item.TestId,
+                IsDemandId = lookup.IsDemandId,
+                Environment = environmentSuffix,
+                Lookup = lookup,
+                Routing = routing,
+                Plan = automaticPlan,
+                JclDecision = jclDecision,
+                ExecutionGroup = group,
+                Trace = trace,
+                Branch23Override = item.Branch23Override,
+                CategoryOverride = item.CategoryOverride,
+                RowFunds = item.Funds,
+                EffectiveOverrides = effectiveOverrides
+            };
+        }
+
+        private async Task ExecutePreAnalyzedRowAsync(
+            BatchPreAnalyzedRow row,
+            string shortEnvironment,
+            string environmentSuffix,
+            string cus,
+            bool skipPrime,
+            string username,
+            string password,
+            string? defaultBranch23Funds,
+            ActivationJobSelection? jobSelection,
+            bool manualPaymentOverride,
+            int totalItems,
+            SemaphoreSlim? mainframeSemaphore,
             ConcurrentBag<ContractActivationTrace> traces,
             Func<int> incrementProcessed,
             Func<int> getProcessed,
             Func<int> incrementSuccess,
             Func<int> incrementAlreadyActive,
+            Func<int> incrementPausedBroker,
             Func<int> incrementError,
             Action<string>? onProgress,
             Action<ContractActivationTrace>? onContractCompleted,
             Action<BatchProgressInfo>? onBatchProgress,
+            Action<ContractActivationTrace>? onContractStatusUpdated,
+            Action<IReadOnlyList<PendingBrokerActivationItem>>? onBrokerQueueUpdated,
             CancellationToken token)
         {
+            ContractActivationTrace trace = row.Trace;
             var contractStopwatch = Stopwatch.StartNew();
-            bool itemIsDemandId = ExcelHelper.IsDemandIdInput(item.RawInput);
-
-            ContractActivationTrace trace = CreateInitialTrace(
-                item,
-                itemIsDemandId,
-                environment,
-                cus,
-                bucp,
-                cmdpmt,
-                defaultProcess,
-                skipPrime,
-                username);
-
             bool traceAdded = false;
+
+            string effectiveProcess = !string.IsNullOrWhiteSpace(trace.ProcessCode)
+                ? trace.ProcessCode
+                : trace.Channel;
+            bool effectiveBranch23 = trace.ProductCategory.RequiresFundsAndVniJobs();
+            IBranch23FundSource? branch23FundSource =
+                BuildBranch23FundSource(effectiveBranch23, row.RowFunds, defaultBranch23Funds);
+
+            bool hasRowPaymentOverride =
+                row.EffectiveOverrides.ContainsKey("BUCP") ||
+                row.EffectiveOverrides.ContainsKey("CMDPMT");
 
             try
             {
                 token.ThrowIfCancellationRequested();
 
-                ActivationLookupResult lookup;
-                PreActivationRoutingInfo? routing = null;
-                AutomaticActivationPlan? automaticPlan = null;
-
-                await databaseSemaphore.WaitAsync(token).ConfigureAwait(false);
-
-                try
+                if (mainframeSemaphore != null)
                 {
-                    lookup = await _dataService
-                        .ResolveContractForActivationAsync(
-                            item.RawInput,
-                            itemIsDemandId,
-                            environmentSuffix,
-                            token)
-                        .ConfigureAwait(false);
-
-                    bool lookupAlreadyComplete =
-                        lookup.FoundInElia &&
-                        !string.IsNullOrWhiteSpace(lookup.ContractNumber) &&
-                        !string.IsNullOrWhiteSpace(lookup.ProductCode) &&
-                        !string.IsNullOrWhiteSpace(lookup.ProcessCode) &&
-                        !string.IsNullOrWhiteSpace(lookup.ChannelCode) &&
-                        (lookup.PaymentDate.HasValue || lookup.FirstPaymentDate.HasValue || lookup.ContractStartDate.HasValue || lookup.DemandCreationDate.HasValue);
-
-                    string demandCandidate = itemIsDemandId ? item.RawInput : lookup.DemandId;
-                    if (!lookupAlreadyComplete &&
-                        !string.IsNullOrWhiteSpace(demandCandidate) &&
-                        long.TryParse(demandCandidate, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
-                    {
-                        routing = await TryResolveRoutingAsync(
-                                demandCandidate,
-                                environmentSuffix,
-                                onProgress,
-                                token)
-                            .ConfigureAwait(false);
-                    }
-
-                    var mergedOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                    if (inputMode.AllowsManualOverrides())
-                    {
-                        if (!string.IsNullOrWhiteSpace(bucp))
-                            mergedOverrides["BUCP"] = bucp.Trim();
-                        if (!string.IsNullOrWhiteSpace(cmdpmt))
-                            mergedOverrides["CMDPMT"] = cmdpmt.Trim();
-                        if (!string.IsNullOrWhiteSpace(defaultProcess))
-                            mergedOverrides["PROCESS"] = defaultProcess.Trim();
-
-                        if (uiOverrides != null)
-                        {
-                            foreach (var kvp in uiOverrides)
-                            {
-                                if (!string.IsNullOrWhiteSpace(kvp.Value))
-                                {
-                                    mergedOverrides[kvp.Key] = kvp.Value.Trim();
-                                }
-                            }
-                        }
-
-                        foreach (var kvp in item.Overrides)
-                        {
-                            if (!string.IsNullOrWhiteSpace(kvp.Value))
-                            {
-                                mergedOverrides[kvp.Key] = kvp.Value.Trim();
-                            }
-                        }
-                    }
-
-                    automaticPlan = await _dataService.ResolveAutomaticActivationPlanAsync(
-                            item.RawInput,
-                            itemIsDemandId,
-                            environmentSuffix,
-                            cus,
-                            item.Branch23Override ?? markAllAsBranch23,
-                            inputMode,
-                            mergedOverrides,
-                            token,
-                            lookup,
-                            routing)
-                        .ConfigureAwait(false);
+                    await mainframeSemaphore.WaitAsync(token).ConfigureAwait(false);
                 }
-                finally
-                {
-                    databaseSemaphore.Release();
-                }
-
-                bool effectiveBranch23 = automaticPlan != null
-                    ? automaticPlan.IsBranch23
-                    : ResolveEffectiveBranch23(item, markAllAsBranch23, routing, trace);
-
-                bool onlyRunningPostActivationBranch23Steps =
-                    effectiveBranch23 &&
-                    jobSelection != null &&
-                    !jobSelection.RequiresPremelia &&
-                    jobSelection.HasAnyBranch23Step;
-
-                bool bypassPrimeAndActiveChecks =
-                    skipPrime ||
-                    onlyRunningPostActivationBranch23Steps ||
-                    (jobSelection != null && !jobSelection.RunAddPrct && !jobSelection.UseSqlPrctInsert);
-
-                if (automaticPlan != null)
-                {
-                    if ((automaticPlan.ResumeStrategy == ActivationResumeStrategy.AlreadyActive ||
-                         automaticPlan.IsAlreadyActive) &&
-                        !bypassPrimeAndActiveChecks)
-                    {
-                        PopulateTraceFromLookup(trace, lookup);
-                        throw new InvalidOperationException("ALREADY_ACTIVE");
-                    }
-
-                    IReadOnlyList<ActivationPlanIssue> blockingIssues =
-                        automaticPlan.Validate()
-                            .Where(issue => issue.IsBlocking &&
-                                            !(bypassPrimeAndActiveChecks &&
-                                              (issue.Code == "ALREADY_ACTIVE" ||
-                                               issue.Code == "PREMIUM_NOT_POSITIVE" ||
-                                               issue.Code == "PREMIUM_CANDIDATE_COUNT_INVALID" ||
-                                               issue.Code == "MULTIPLE_EXISTING_RECEIPTS" ||
-                                               issue.Code == "PAYMENT_CANDIDATE_MISSING" ||
-                                               issue.Code == "BUCP_MISSING" ||
-                                               issue.Code == "CMDPMT_MISSING" ||
-                                               issue.Code == "CHANNEL_NOT_SUPPORTED" ||
-                                               issue.Code == "INVALID_PAYMENT_PAIR")))
-                            .ToList();
-                    if (blockingIssues.Count > 0)
-                    {
-                        PopulateTraceFromLookup(trace, lookup);
-                        trace.FailureStage = "AUTOMATIC_PLAN_VALIDATION";
-                        trace.FailureReason = string.Join(
-                            " | ",
-                            blockingIssues.Select(issue => $"{issue.Code}: {issue.Message}"));
-                        throw new InvalidOperationException(trace.FailureReason);
-                    }
-
-                    if (!ContractNumberHelper.TryDeriveNoCnt(
-                            automaticPlan.MainframeContractNumber,
-                            allowTechnicalShortContract: true,
-                            out long verifiedBatchNoCnt,
-                            out _) ||
-                        verifiedBatchNoCnt <= 0)
-                    {
-                        PopulateTraceFromLookup(trace, lookup);
-                        trace.FailureStage = "CONTRACT_NO_CNT_INVALID";
-                        trace.FailureReason =
-                            $"Sécurité minimale : NO_CNT LISA invalide ou non identifiable pour '{item.RawInput}'.";
-                        throw new InvalidOperationException(trace.FailureReason);
-                    }
-                }
-
-                PopulateTraceFromLookup(trace, lookup);
-
-                if (automaticPlan != null)
-                {
-                    trace.ResolvedContract = !string.IsNullOrWhiteSpace(automaticPlan.ContractNumber)
-                        ? automaticPlan.ContractNumber
-                        : trace.ResolvedContract;
-                    trace.JclContract = !string.IsNullOrWhiteSpace(automaticPlan.MainframeContractNumber)
-                        ? automaticPlan.MainframeContractNumber
-                        : trace.JclContract;
-                    trace.EliaUconId = !string.IsNullOrWhiteSpace(automaticPlan.EliaId)
-                        ? automaticPlan.EliaId
-                        : trace.EliaUconId;
-                    trace.DemandId = !string.IsNullOrWhiteSpace(automaticPlan.DemandId)
-                        ? automaticPlan.DemandId
-                        : trace.DemandId;
-                    if (!string.IsNullOrWhiteSpace(automaticPlan.LisaInternalId))
-                    {
-                        trace.LisaInternalId = automaticPlan.LisaInternalId;
-                    }
-                    trace.Bucp = manualPaymentOverride && Settings.ActivationAutomation.IsSupportedManualPair(bucp, cmdpmt)
-                        ? AutomaticActivationPlan.NormalizeBucp(bucp)
-                        : automaticPlan.Bucp;
-                    trace.Cmdpmt = manualPaymentOverride && Settings.ActivationAutomation.IsSupportedManualPair(bucp, cmdpmt)
-                        ? cmdpmt.Trim().ToUpperInvariant()
-                        : automaticPlan.PaymentCommand;
-                    trace.PaymentChannel = automaticPlan.PaymentChannel;
-                    trace.EliaChannelCode = automaticPlan.ChannelCode;
-                    trace.BusinessChannel = !string.IsNullOrWhiteSpace(automaticPlan.ResolvedChannel) &&
-                                            automaticPlan.ResolvedChannel != "UNKNOWN"
-                        ? automaticPlan.ResolvedChannel
-                        : ResolveBusinessChannelName(automaticPlan.ChannelCode);
-                    trace.ProductCode = automaticPlan.ProductCode;
-                    trace.ProcessCode = automaticPlan.ProcessCode;
-                    trace.RoutingRule = automaticPlan.RoutingRule;
-                    trace.RunDate = automaticPlan.Drun;
-                    trace.RunDateSource = automaticPlan.RunDateSource;
-                    trace.RawPremium = automaticPlan.GrossPremium.ToString("0.00", CultureInfo.InvariantCulture);
-                    trace.FundFeatureCount = Math.Max(trace.FundFeatureCount, automaticPlan.FundFeatureCount);
-                    if (automaticPlan.ResolvedFunds != null && automaticPlan.ResolvedFunds.Count > 0)
-                    {
-                        trace.Branch23Funds = automaticPlan.ResolvedFunds.ToList();
-                        trace.Branch23FundsSource = automaticPlan.FundsSource;
-                    }
-                    trace.RoutingDiagnostic =
-                        automaticPlan.RoutingRule +
-                        " | BusinessChannel=" + trace.BusinessChannel +
-                        " | BUCP/CMDPMT=" + trace.Bucp + "/" +
-                        trace.Cmdpmt +
-                        " | AutomaticRoutingStatus=" +
-                        automaticPlan.RoutingStatus +
-                        " | RunDate=" + automaticPlan.Drun +
-                        " | RunDateSource=" + automaticPlan.RunDateSource;
-                }
-
-                string effectiveProcess = automaticPlan != null
-                    ? automaticPlan.ProcessCode
-                    : ResolveEffectiveProcess(defaultProcess, routing);
-
-                trace.Channel = effectiveProcess;
-                trace.IsBranch23 = effectiveBranch23;
-
-                if (routing != null)
-                {
-                    AppendRoutingInformation(trace, routing);
-
-                    onProgress?.Invoke(
-                        $"Excel Row #{trace.RowNum} | Routing resolved | Demand={trace.DemandId} | " +
-                        $"Contract={trace.ResolvedContract} | " +
-                        $"Product={DisplayValue(trace.ProductCode)} | " +
-                        $"Process={DisplayValue(trace.ProcessCode)} | " +
-                        $"Branch={trace.BranchDisplay} | " +
-                        $"Status={trace.RoutingStatus}");
-                }
-
-                if (!ValidateLookupForActivation(item, itemIsDemandId, environment, lookup, routing, trace))
-                {
-                    CompleteFailedTrace(trace, contractStopwatch);
-                    AddTraceOnce(traces, trace, ref traceAdded);
-                    incrementError();
-                    int processed = incrementProcessed();
-                    onContractCompleted?.Invoke(trace);
-                    ReportBatchProgress(onBatchProgress, trace, processed, totalItems);
-                    onProgress?.Invoke(
-                        $"[{processed}/{totalItems}] Excel Row #{item.RowNumber} ELIA lookup failed for {item.RawInput}: {trace.FailureReason}");
-                    return;
-                }
-
-                string premium = automaticPlan != null
-                    ? automaticPlan.GrossPremium.ToString("0.00", CultureInfo.InvariantCulture)
-                    : ResolvePremium(lookup, routing);
-
-                trace.RawPremium = premium;
-
-                if (!HasPositivePremium(premium) &&
-                    !skipPrime &&
-                    !string.Equals(effectiveProcess, "C05", StringComparison.OrdinalIgnoreCase))
-                {
-                    ConfigurePremiumFailure(trace, lookup, environment);
-                    CompleteFailedTrace(trace, contractStopwatch);
-                    AddTraceOnce(traces, trace, ref traceAdded);
-                    incrementError();
-                    int processed = incrementProcessed();
-                    onContractCompleted?.Invoke(trace);
-                    ReportBatchProgress(onBatchProgress, trace, processed, totalItems);
-                    onProgress?.Invoke(
-                        $"[{processed}/{totalItems}] Excel Row #{item.RowNumber} Mainframe skipped for {trace.ResolvedContract}: missing or zero premium.");
-                    return;
-                }
-
-                IBranch23FundSource? branch23FundSource =
-                    BuildBranch23FundSource(effectiveBranch23, item.Funds, defaultBranch23Funds);
-
-                await mainframeSemaphore.WaitAsync(token).ConfigureAwait(false);
 
                 try
                 {
                     token.ThrowIfCancellationRequested();
+                    trace.StartTime = DateTime.Now;
+                    trace.FinalStatus = "RUNNING";
+                    onContractStatusUpdated?.Invoke(trace);
 
                     ReportBatchProgress(
                         onBatchProgress,
@@ -579,14 +1372,14 @@ namespace AutoActivator.Services
                         statusOverride: "RUNNING");
 
                     onProgress?.Invoke(
-                        $"Excel Row #{trace.RowNum}: Activating {trace.ResolvedContract} ({trace.JclContract}), " +
-                        $"process {effectiveProcess}, {trace.BranchDisplay}.");
+                        $"Excel Row #{trace.RowNum}: Exécution {trace.ResolvedContract} ({trace.JclContract}) — " +
+                        $"{trace.CategoryDisplay} | {trace.DistributionChannel.ToChannelBadge()}.");
 
-                     await _dataService
+                    await _dataService
                         .ExecuteActivationSequenceAsync(
                             trace.JclContract,
-                            premium,
-                            environment,
+                            trace.RawPremium,
+                            shortEnvironment,
                             cus,
                             trace.Bucp,
                             trace.Cmdpmt,
@@ -598,6 +1391,7 @@ namespace AutoActivator.Services
                             message =>
                             {
                                 onProgress?.Invoke($"{trace.ResolvedContract}: {message}");
+                                onContractStatusUpdated?.Invoke(trace);
                                 int totalSteps = effectiveBranch23 ? 8 : 5;
                                 int doneSteps = trace.Steps?.Count(s => s.IsSuccess || s.IsSkipped || s.Status == "CompleteRc8") ?? 0;
                                 double fraction = Math.Clamp((doneSteps + 0.35) / (totalSteps + 1.0), 0.05, 0.95);
@@ -615,17 +1409,43 @@ namespace AutoActivator.Services
                             branch23FundSource,
                             branch23ActivationOnly: Settings.Branch23Activation.Branch23ActivationOnly,
                             jobSelection: jobSelection,
-                            manualPaymentOverride: manualPaymentOverride)
+                            manualPaymentOverride: manualPaymentOverride || hasRowPaymentOverride,
+                            executionPhase: skipPrime
+                                ? ActivationExecutionPhase.SkipPrimeReplay
+                                : ActivationExecutionPhase.StandardOrMixedPass)
                         .ConfigureAwait(false);
                 }
                 finally
                 {
-                    mainframeSemaphore.Release();
+                    mainframeSemaphore?.Release();
                 }
 
                 contractStopwatch.Stop();
                 trace.EndTime = DateTime.Now;
-                trace.TotalDurationMs = contractStopwatch.ElapsedMilliseconds;
+                trace.TotalDurationMs += contractStopwatch.ElapsedMilliseconds;
+
+                // Cas Broker mis en pause avant LI1J04D0 (jamais compté comme erreur !)
+                if (trace.IsPausedForBrokerWeb)
+                {
+                    trace.FinalStatus = "WAITING_BROKER_WEB";
+                    trace.LifecycleState = ContractExecutionLifecycleState.WaitingBrokerManualWeb;
+
+                    AddTraceOnce(traces, trace, ref traceAdded);
+                    incrementPausedBroker();
+                    int doneBroker = incrementProcessed();
+                    onContractStatusUpdated?.Invoke(trace);
+                    onContractCompleted?.Invoke(trace);
+                    ReportBatchProgress(onBatchProgress, trace, doneBroker, totalItems, statusOverride: "WAITING_BROKER_WEB");
+
+                    await NotifyBrokerQueueSnapshotAsync(environmentSuffix, onBrokerQueueUpdated, token)
+                        .ConfigureAwait(false);
+
+                    onProgress?.Invoke(
+                        $"[{doneBroker}/{totalItems}] Excel Row #{trace.RowNum} Mis en pause avant LI1J04D0 (File Web Broker) : " +
+                        $"{trace.ResolvedContract} ({trace.CategoryDisplay}, {trace.TotalDurationMs / 1000.0:F1}s).");
+                    return;
+                }
+
                 trace.FinalStatus = string.Equals(
                         trace.LisaInternalId,
                         "PENDING_ASYNC_LISA_CREATION",
@@ -636,26 +1456,33 @@ namespace AutoActivator.Services
                 AddTraceOnce(traces, trace, ref traceAdded);
                 incrementSuccess();
                 int currentSuccess = incrementProcessed();
+                onContractStatusUpdated?.Invoke(trace);
                 onContractCompleted?.Invoke(trace);
                 ReportBatchProgress(onBatchProgress, trace, currentSuccess, totalItems);
 
                 onProgress?.Invoke(
-                    $"[{currentSuccess}/{totalItems}] Excel Row #{trace.RowNum} Activated: {trace.ResolvedContract} " +
-                    $"({trace.BranchDisplay}, {trace.TotalDurationMs / 1000.0:F1}s).");
+                    $"[{currentSuccess}/{totalItems}] Excel Row #{trace.RowNum} Activé : {trace.ResolvedContract} " +
+                    $"({trace.CategoryDisplay}, {trace.TotalDurationMs / 1000.0:F1}s).");
             }
             catch (OperationCanceledException)
             {
                 contractStopwatch.Stop();
                 trace.EndTime = DateTime.Now;
-                trace.TotalDurationMs = contractStopwatch.ElapsedMilliseconds;
+                trace.TotalDurationMs += contractStopwatch.ElapsedMilliseconds;
                 trace.FinalStatus = "CANCELLED";
+                trace.LifecycleState = ContractExecutionLifecycleState.Cancelled;
 
-                if (string.IsNullOrWhiteSpace(trace.FailureStage))
+                if (string.IsNullOrWhiteSpace(trace.FailureStage) || trace.FailureStage == "NONE")
+                {
                     trace.FailureStage = "USER_CANCELLED";
+                }
                 if (string.IsNullOrWhiteSpace(trace.FailureReason))
+                {
                     trace.FailureReason = "Batch execution was cancelled by the user.";
+                }
 
                 AddTraceOnce(traces, trace, ref traceAdded);
+                onContractStatusUpdated?.Invoke(trace);
                 onContractCompleted?.Invoke(trace);
                 throw;
             }
@@ -663,34 +1490,70 @@ namespace AutoActivator.Services
             {
                 contractStopwatch.Stop();
                 trace.EndTime = DateTime.Now;
-                trace.TotalDurationMs = contractStopwatch.ElapsedMilliseconds;
+                trace.TotalDurationMs += contractStopwatch.ElapsedMilliseconds;
 
                 int processed = incrementProcessed();
 
                 if (string.Equals(exception.Message, "ALREADY_ACTIVE", StringComparison.Ordinal))
                 {
                     trace.FinalStatus = "ALREADY_ACTIVE";
+                    trace.LifecycleState = ContractExecutionLifecycleState.AlreadyActive;
                     AddTraceOnce(traces, trace, ref traceAdded);
                     incrementAlreadyActive();
+                    onContractStatusUpdated?.Invoke(trace);
                     onContractCompleted?.Invoke(trace);
                     ReportBatchProgress(onBatchProgress, trace, processed, totalItems);
                     onProgress?.Invoke(
-                        $"[{processed}/{totalItems}] Excel Row #{trace.RowNum} Already active: {trace.ResolvedContract}.");
+                        $"[{processed}/{totalItems}] Excel Row #{trace.RowNum} Déjà actif en LISA : {trace.ResolvedContract}.");
                     return;
                 }
 
-                trace.FinalStatus = "FAILED";
+                if (!trace.IsMissingInScnttAfterD2)
+                {
+                    trace.FinalStatus = "FAILED";
+                    trace.LifecycleState = ContractExecutionLifecycleState.Failed;
+                }
+
                 if (string.IsNullOrWhiteSpace(trace.FailureReason))
+                {
                     trace.FailureReason = exception.Message;
-                if (string.IsNullOrWhiteSpace(trace.FailureStage))
+                }
+                if (string.IsNullOrWhiteSpace(trace.FailureStage) || trace.FailureStage == "NONE")
+                {
                     trace.FailureStage = "BATCH_ITEM_EXECUTION";
+                }
 
                 AddTraceOnce(traces, trace, ref traceAdded);
                 incrementError();
+                onContractStatusUpdated?.Invoke(trace);
                 onContractCompleted?.Invoke(trace);
                 ReportBatchProgress(onBatchProgress, trace, processed, totalItems);
                 onProgress?.Invoke(
-                    $"[{processed}/{totalItems}] Excel Row #{item.RowNumber} Failed: {item.RawInput}. Stage={trace.FailureStage}. {trace.FailureReason}");
+                    $"[{processed}/{totalItems}] Excel Row #{row.RowNumber} Échec : {row.RawInput}. Stage={trace.FailureStage}. {trace.FailureReason}");
+            }
+        }
+
+        private async Task NotifyBrokerQueueSnapshotAsync(
+            string environmentSuffix,
+            Action<IReadOnlyList<PendingBrokerActivationItem>>? onBrokerQueueUpdated,
+            CancellationToken token)
+        {
+            if (onBrokerQueueUpdated == null)
+            {
+                return;
+            }
+
+            try
+            {
+                IReadOnlyList<PendingBrokerActivationItem> currentQueue =
+                    await _brokerQueueService
+                        .GetItemsByEnvironmentAsync(environmentSuffix, includeCompleted: false, token)
+                        .ConfigureAwait(false);
+                onBrokerQueueUpdated(currentQueue);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Debug.WriteLine($"[BatchActivationService] Broker queue callback warning: {ex.Message}");
             }
         }
 
@@ -718,231 +1581,9 @@ namespace AutoActivator.Services
             catch (Exception exception)
             {
                 onProgress?.Invoke(
-                    $"Routing warning for Demand {demandId}: {exception.Message}. Legacy values will be used.");
+                    $"Routing warning for Demand {demandId}: {exception.Message}.");
                 return null;
             }
-        }
-
-        private static string ResolveEffectiveProcess(
-            string defaultProcess,
-            PreActivationRoutingInfo? routing)
-        {
-            if (routing != null &&
-                PreActivationRoutingService.IsSupportedActivationProcess(routing.ProcessCode))
-            {
-                return routing.ProcessCode.Trim().ToUpperInvariant();
-            }
-
-            return string.IsNullOrWhiteSpace(defaultProcess)
-                ? string.Empty
-                : defaultProcess.Trim().ToUpperInvariant();
-        }
-
-        private static bool ResolveEffectiveBranch23(
-            BatchInputItem item,
-            bool markAllAsBranch23,
-            PreActivationRoutingInfo? routing,
-            ContractActivationTrace trace)
-        {
-            if (item.Branch23Override.HasValue)
-            {
-                trace.Branch23Source = "Input file BR23 override";
-                return item.Branch23Override.Value;
-            }
-
-            if (routing?.IsBranch23 == true ||
-                trace.BranchClassification == ContractBranchClassification.Branch23 ||
-                trace.BranchClassification == ContractBranchClassification.CompositeWithFunds ||
-                trace.FundFeatureCount > 0)
-            {
-                trace.Branch23Source = routing != null
-                    ? $"{routing.BranchDetectionSource}: {routing.BranchDetectionReason}"
-                    : $"{trace.BranchDetectionSource}: {trace.BranchDetectionReason}";
-                return true;
-            }
-
-            if (routing?.BranchClassification == ContractBranchClassification.Standard ||
-                trace.BranchClassification == ContractBranchClassification.Standard)
-            {
-                trace.Branch23Source = routing != null
-                    ? $"{routing.BranchDetectionSource}: {routing.BranchDetectionReason}"
-                    : $"{trace.BranchDetectionSource}: {trace.BranchDetectionReason}";
-                return false;
-            }
-
-            if (markAllAsBranch23)
-            {
-                trace.Branch23Source = "Manual whole-batch override";
-                return true;
-            }
-
-            trace.Branch23Source = "Branche 21 (Standard default)";
-            return false;
-        }
-
-        private static void AppendRoutingInformation(
-            ContractActivationTrace trace,
-            PreActivationRoutingInfo routing)
-        {
-            ArgumentNullException.ThrowIfNull(trace);
-            ArgumentNullException.ThrowIfNull(routing);
-
-            string routingSummary = routing.ToDiagnosticSummary();
-
-            trace.DbDiagnosticStatus =
-                string.IsNullOrWhiteSpace(trace.DbDiagnosticStatus) ||
-                string.Equals(trace.DbDiagnosticStatus, "N/A", StringComparison.OrdinalIgnoreCase)
-                    ? routingSummary
-                    : trace.DbDiagnosticStatus + " | " + routingSummary;
-
-            if (!string.IsNullOrWhiteSpace(routing.Environment))
-            {
-                string resolvedEnvironment = NormalizeShortEnvironment(routing.Environment);
-                trace.Environment = resolvedEnvironment;
-                trace.EnvIms = resolvedEnvironment == "D" ? "T" : "C";
-                trace.Q2Region = resolvedEnvironment == "D" ? "Q2T" : "Q2C";
-                trace.FastCtrlDsn = resolvedEnvironment == "D"
-                    ? "I0T.DB.CA.FIB.FASTCTRL"
-                    : "I10.DB.CA.FIB.FASTCTRL";
-            }
-
-            trace.DemandId = routing.DemandId.ToString(CultureInfo.InvariantCulture);
-
-            if (routing.EliaContractId.HasValue)
-            {
-                trace.EliaUconId = routing.EliaContractId.Value.ToString(CultureInfo.InvariantCulture);
-            }
-
-            if (!string.IsNullOrWhiteSpace(routing.ContractNumber))
-            {
-                trace.ResolvedContract = routing.ContractNumber.Trim();
-            }
-
-            trace.ProductCode = routing.ProductCode ?? string.Empty;
-            trace.ProcessCode = routing.ProcessCode ?? string.Empty;
-            trace.EliaChannelCode = routing.ChannelCode ?? string.Empty;
-            trace.BusinessChannel = routing.BusinessChannelName;
-            trace.ApplicationChannelCode = routing.ApplicationChannelCode ?? string.Empty;
-            trace.DemandStatus = routing.DemandStatus ?? string.Empty;
-
-            if (PreActivationRoutingService.IsSupportedActivationProcess(routing.ProcessCode))
-            {
-                trace.Channel = routing.ProcessCode!.Trim().ToUpperInvariant();
-            }
-
-            if (routing.PremiumSequence.HasValue)
-            {
-                trace.PremiumSequence = routing.PremiumSequence.Value.ToString(CultureInfo.InvariantCulture);
-            }
-
-            if (routing.GrossPremium.HasValue)
-            {
-                trace.RawPremium = routing.GrossPremium.Value.ToString("0.00", CultureInfo.InvariantCulture);
-            }
-
-            if (routing.NetPremium.HasValue)
-            {
-                trace.NetPremium = routing.NetPremium.Value.ToString("0.00", CultureInfo.InvariantCulture);
-            }
-
-            trace.PaymentMethodCode = routing.PaymentMethodCode ?? string.Empty;
-            trace.PremiumGroupType = routing.PremiumGroupType ?? string.Empty;
-            trace.FundFeatureCount = routing.FundFeatureCount;
-            trace.BranchClassification = routing.BranchClassification;
-            trace.BranchDetectionSource = routing.BranchDetectionSource;
-            trace.BranchDetectionReason = routing.BranchDetectionReason;
-            trace.RoutingStatus = routing.RoutingStatus;
-
-            string routingEvidence =
-                $"BusinessChannel={routing.BusinessChannelName} | " +
-                $"ChannelCode={routing.NormalizedChannelCode} | " +
-                $"BUCP/CMDPMT={routing.ProposedBucp}/{routing.ProposedPaymentCommand} | " +
-                $"Rule={routing.PaymentRoutingRule}";
-            trace.RoutingDiagnostic = string.IsNullOrWhiteSpace(routing.RoutingDiagnostic)
-                ? routingEvidence
-                : routing.RoutingDiagnostic + " | " + routingEvidence;
-
-            if (string.IsNullOrWhiteSpace(trace.Bucp))
-                trace.Bucp = routing.ProposedBucp;
-            if (string.IsNullOrWhiteSpace(trace.Cmdpmt))
-                trace.Cmdpmt = routing.ProposedPaymentCommand;
-
-            if (routing.IsBranch23)
-            {
-                trace.IsBranch23 = true;
-                trace.Branch23Source = $"{routing.BranchDetectionSource}: {routing.BranchDetectionReason}";
-            }
-            else if (routing.BranchClassification == ContractBranchClassification.Standard)
-            {
-                trace.IsBranch23 = false;
-                trace.Branch23Source = $"{routing.BranchDetectionSource}: {routing.BranchDetectionReason}";
-            }
-        }
-
-        private static bool ValidateLookupForActivation(
-            BatchInputItem item,
-            bool isDemandId,
-            string environment,
-            ActivationLookupResult lookup,
-            PreActivationRoutingInfo? routing,
-            ContractActivationTrace trace)
-        {
-            if (isDemandId && string.IsNullOrWhiteSpace(lookup.ContractNumber))
-            {
-                trace.FinalStatus = "FAILED";
-                trace.FailureStage = routing?.RoutingStatus == PreActivationRoutingStatus.EliaContractNotLinked
-                    ? "ELIA_CONTRACT_NOT_LINKED"
-                    : "DB_DEMAND_LOOKUP";
-                trace.FailureReason =
-                    $"No contract number is currently associated with Demand ID '{item.RawInput}' in {environment}000.";
-                trace.RootCauseAnalysis =
-                    "The Demand exists without a linked UCON contract, or TB5UCON does not yet contain an external contract reference.";
-                trace.RecommendedAction =
-                    "Verify the Demand status in TB5HDMD and the links in TB5HELT/TB5UCON.";
-                return false;
-            }
-
-            if (string.IsNullOrWhiteSpace(lookup.ContractNumber))
-            {
-                trace.FinalStatus = "FAILED";
-                trace.FailureStage = "DB_CONTRACT_NOT_FOUND";
-                trace.FailureReason = $"Contract '{item.RawInput}' was not found in {environment}000.";
-                trace.RootCauseAnalysis = "No matching contract reference was found in TB5UCON.";
-                trace.RecommendedAction = "Verify the contract format and environment.";
-                return false;
-            }
-
-            if (string.IsNullOrWhiteSpace(lookup.JclContract))
-            {
-                trace.FinalStatus = "FAILED";
-                trace.FailureStage = "JCL_CONTRACT_NOT_RESOLVED";
-                trace.FailureReason =
-                    $"The JCL contract identifier could not be generated from '{lookup.ContractNumber}'.";
-                trace.RootCauseAnalysis =
-                    "The resolved contract reference does not match the expected extended contract format.";
-                trace.RecommendedAction = "Verify the contract format before submitting jobs.";
-                return false;
-            }
-
-            return true;
-        }
-
-        private static void ConfigurePremiumFailure(
-            ContractActivationTrace trace,
-            ActivationLookupResult lookup,
-            string environment)
-        {
-            trace.FinalStatus = "FAILED";
-            trace.FailureStage = lookup.FoundInElia ? "DB_PREMIUM_ZERO" : "DB_CONTRACT_NOT_FOUND";
-            trace.FailureReason = lookup.FoundInElia
-                ? $"Contract '{trace.ResolvedContract}' has no positive gross premium in TB5UPRP."
-                : $"Contract '{trace.RawInput}' does not exist in ELIA environment {environment}000.";
-            trace.RootCauseAnalysis = lookup.FoundInElia
-                ? "ADDPRCT requires IT5UPRPUBRU to be greater than zero when Skip Prime is disabled."
-                : "No ELIA contract was found for the supplied identifier.";
-            trace.RecommendedAction = lookup.FoundInElia
-                ? "Verify TB5UPRP, or enable Skip Prime if the contract requires activation without premium."
-                : "Verify the input identifier and environment.";
         }
     }
 }

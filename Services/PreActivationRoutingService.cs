@@ -16,7 +16,8 @@ namespace AutoActivator.Services
     /// Résout le contexte nécessaire à l'activation d'un contrat directement depuis les données ELIA.
     /// Découpé en classes partielles :
     /// - PreActivationRoutingService.cs : API publique et résolution principale du contexte ELIA ;
-    /// - PreActivationRoutingService.Helpers.cs : Résolution des fonds (TB5UGFF/TB5UPRF), classification Branche 21/23 et helpers SQL.
+    /// - PreActivationRoutingService.Helpers.cs : Résolution des fonds actifs (TB5UGFF/TB5UPRF/TB5UFML),
+    ///   classification C01 B21/B23 & C05 Sans/Avec Fonds et helpers SQL.
     /// </summary>
     public sealed partial class PreActivationRoutingService
     {
@@ -108,16 +109,21 @@ namespace AutoActivator.Services
             ArgumentNullException.ThrowIfNull(candidate);
             cancellationToken.ThrowIfCancellationRequested();
 
+            bool isC05 = ContractProfileClassifier.IsC05Process(candidate.ProcessCode);
+
             bool shouldLoadFunds =
                 (candidate.FundFeatureCount.HasValue && candidate.FundFeatureCount.Value > 0) ||
+                (candidate.FormulaFeatureCount.HasValue && candidate.FormulaFeatureCount.Value > 0) ||
                 !candidate.FundFeatureCount.HasValue ||
-                IsKnownBranch23Product(candidate.ProductCode);
+                (!isC05 && IsKnownBranch23Product(candidate.ProductCode));
 
             FundFeatureLoadResult fundFeatureLoadResult = shouldLoadFunds
                 ? await TryGetFundFeaturesAsync(
                         candidate.DemandId,
                         candidate.EliaContractId,
                         candidate.Environment,
+                        candidate.AddendumSequence,
+                        candidate.FormulaFeatureCount ?? 0,
                         cancellationToken)
                     .ConfigureAwait(false)
                 : new FundFeatureLoadResult
@@ -128,7 +134,12 @@ namespace AutoActivator.Services
             cancellationToken.ThrowIfCancellationRequested();
 
             BranchResolution branchResolution =
-                ResolveBranchClassification(candidate.ProductCode, fundFeatureLoadResult.Features);
+                ResolveBranchClassification(
+                    candidate.ProcessCode,
+                    candidate.ProductCode,
+                    fundFeatureLoadResult.Features,
+                    candidate.FundFeatureCount ?? 0,
+                    candidate.HistoricalFundFeatureCount ?? 0);
 
             PreActivationRoutingStatus routingStatus =
                 ResolveRoutingStatus(candidate, branchResolution);
@@ -154,6 +165,29 @@ namespace AutoActivator.Services
             PreActivationRoutingStatus routingStatus,
             string routingDiagnostic)
         {
+            IReadOnlyList<EliaFundFeature> safeFeatures = fundFeatures ?? Array.Empty<EliaFundFeature>();
+            int activeFunds = Math.Max(
+                candidate.FundFeatureCount ?? 0,
+                safeFeatures.Count(f => f.IsActiveFeature));
+            int historicalFunds = Math.Max(
+                candidate.HistoricalFundFeatureCount ?? 0,
+                Math.Max(activeFunds, safeFeatures.Count));
+
+            PreActivationBusinessChannel resolvedBusinessChannel =
+                PreActivationRoutingInfo.ResolveBusinessChannel(candidate.ChannelCode);
+            DistributionChannel distributionChannel = resolvedBusinessChannel switch
+            {
+                PreActivationBusinessChannel.Bank => DistributionChannel.Bank,
+                PreActivationBusinessChannel.BrokerNewGeneration => DistributionChannel.Broker,
+                _ => DistributionChannel.Unknown
+            };
+
+            string plannedJclSummary = JclRoutingPolicyService.Default.BuildPlannedPreview(
+                branchResolution.Category,
+                distributionChannel,
+                candidate.ProcessCode,
+                isAlreadyActiveInLisa: false);
+
             return new PreActivationRoutingInfo
             {
                 Environment = Settings.NormalizeShortEnvironment(candidate.Environment),
@@ -178,11 +212,16 @@ namespace AutoActivator.Services
                 ContractStartDate = candidate.ContractStartDate,
                 PaymentMethodCode = NullIfWhiteSpace(candidate.PaymentMethodCode),
                 PremiumGroupType = NullIfWhiteSpace(candidate.PremiumGroupType),
-                FundFeatures = fundFeatures ?? Array.Empty<EliaFundFeature>(),
+                FundFeatures = safeFeatures,
+                ActiveFundFeatureCount = activeFunds,
+                HistoricalFundFeatureCount = historicalFunds,
+                FormulaFeatureCount = candidate.FormulaFeatureCount ?? 0,
+                ProductCategory = branchResolution.Category,
                 BranchClassification = branchResolution.Classification,
                 BranchDetectionSource = branchResolution.Source,
                 BranchDetectionReason = branchResolution.Reason,
-                BusinessChannel = PreActivationRoutingInfo.ResolveBusinessChannel(candidate.ChannelCode),
+                BusinessChannel = resolvedBusinessChannel,
+                PlannedJclSummary = plannedJclSummary,
                 RoutingStatus = routingStatus,
                 RoutingDiagnostic = routingDiagnostic
             };
@@ -313,7 +352,9 @@ namespace AutoActivator.Services
                     ContractStartDate = GetDateTime(row, "ContractStartDate"),
                     PaymentMethodCode = GetString(row, "PaymentMethodCode"),
                     PremiumGroupType = GetString(row, "PremiumGroupType"),
-                    FundFeatureCount = GetInt32(row, "FundFeatureCount"),
+                    FundFeatureCount = GetInt32(row, "ActiveFundFeatureCount") ?? GetInt32(row, "FundFeatureCount"),
+                    HistoricalFundFeatureCount = GetInt32(row, "HistoricalFundFeatureCount"),
+                    FormulaFeatureCount = GetInt32(row, "FormulaFeatureCount"),
                     ReferenceDemandId = GetDecimal(row, "ReferenceDemandId"),
                     LinkedDemandId = GetDecimal(row, "LinkedDemandId"),
                     AddendumSequence = GetInt32(row, "AddendumSequence"),
@@ -373,6 +414,7 @@ namespace AutoActivator.Services
 
             decimal? eliaContractId = null;
             string contractNumber = string.Empty;
+            int? contextAddendum = null;
             try
             {
                 string contractContextQuery = SqlQueries.GetQuery("GET_ELIA_DEMAND_CONTRACT_CONTEXT", normalizedEnvironment);
@@ -385,6 +427,7 @@ namespace AutoActivator.Services
                     {
                         DataRow cRow = ctxTable.Rows[i];
                         eliaContractId ??= GetDecimal(cRow, "EliaContractId");
+                        contextAddendum ??= GetInt32(cRow, "NewAddendumSequence");
                         if (string.IsNullOrWhiteSpace(contractNumber))
                         {
                             string candidateContract = GetString(cRow, "ContractNumber");
@@ -444,6 +487,28 @@ namespace AutoActivator.Services
                 Debug.WriteLine($"[PreActivationRouting] Fallback GET_ELIA_PREMIUM_BY_DEMAND warning: {ex.Message}");
             }
 
+            int? activeFundCount = null;
+            int? historicalFundCount = null;
+            int? formulaCount = null;
+            try
+            {
+                string countQuery = SqlQueries.GetQuery("GET_ELIA_FUND_FEATURE_COUNT_BY_DEMAND", normalizedEnvironment);
+                using DataTable cntTable = await database
+                    .GetDataAsync(countQuery, parameters, cancellationToken)
+                    .ConfigureAwait(false);
+                if (cntTable.Rows.Count > 0)
+                {
+                    DataRow cntRow = cntTable.Rows[0];
+                    activeFundCount = GetInt32(cntRow, "ActiveFundFeatureCount") ?? GetInt32(cntRow, "FundFeatureCount");
+                    historicalFundCount = GetInt32(cntRow, "HistoricalFundFeatureCount");
+                    formulaCount = GetInt32(cntRow, "FormulaFeatureCount");
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Debug.WriteLine($"[PreActivationRouting] Fallback GET_ELIA_FUND_FEATURE_COUNT_BY_DEMAND warning: {ex.Message}");
+            }
+
             var fallbackCandidate = new EnvironmentRoutingCandidate
             {
                 Environment = normalizedEnvironment,
@@ -456,13 +521,16 @@ namespace AutoActivator.Services
                 DemandStatus = GetString(dRow, "DemandStatus"),
                 ReferenceDemandId = GetDecimal(dRow, "ReferenceDemandId"),
                 LinkedDemandId = GetDecimal(dRow, "LinkedDemandId"),
-                AddendumSequence = GetInt32(dRow, "AddendumSequence"),
+                AddendumSequence = contextAddendum ?? GetInt32(dRow, "AddendumSequence"),
                 LastEliaUpdate = GetDateTime(dRow, "LastEliaUpdate"),
                 EliaContractId = eliaContractId,
                 ContractNumber = contractNumber,
                 PremiumSequence = premiumSequence,
                 GrossPremium = grossPremium,
                 NetPremium = netPremium,
+                FundFeatureCount = activeFundCount,
+                HistoricalFundFeatureCount = historicalFundCount,
+                FormulaFeatureCount = formulaCount,
                 RawRoutingStatus = "FALLBACK_OK",
                 MainQuerySucceeded = false,
                 DemandRoutingFallbackUsed = true
@@ -548,6 +616,8 @@ namespace AutoActivator.Services
                 PaymentMethodCode = candidate.PaymentMethodCode,
                 PremiumGroupType = candidate.PremiumGroupType,
                 FundFeatureCount = candidate.FundFeatureCount,
+                HistoricalFundFeatureCount = candidate.HistoricalFundFeatureCount,
+                FormulaFeatureCount = candidate.FormulaFeatureCount,
                 RawRoutingStatus = candidate.RawRoutingStatus,
                 MainQuerySucceeded = candidate.MainQuerySucceeded,
                 DemandRoutingFallbackUsed = true
@@ -685,6 +755,52 @@ namespace AutoActivator.Services
                 return;
             }
 
+            // Enrichir le ChannelCode / ProductCode depuis une autre demande du même UCON si toujours absent (cas C05)
+            if (string.IsNullOrWhiteSpace(candidate.ChannelCode) || string.IsNullOrWhiteSpace(candidate.ProductCode))
+            {
+                try
+                {
+                    using DataTable demandIdsTable = await database
+                        .GetDataAsync(
+                            SqlQueries.GetQuery("GET_ELIA_DEMAND_IDS", normalizedEnvironment),
+                            new Dictionary<string, object> { ["@EliaId"] = candidate.EliaContractId.Value },
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                    for (int i = demandIdsTable.Rows.Count - 1; i >= 0; i--)
+                    {
+                        decimal? otherDemandId = GetDecimal(demandIdsTable.Rows[i], "IT5HDMDAIDN");
+                        if (!otherDemandId.HasValue || otherDemandId.Value == candidate.DemandId)
+                            continue;
+
+                        using DataTable otherRouting = await database
+                            .GetDataAsync(
+                                SqlQueries.GetQuery("GET_ELIA_DEMAND_ROUTING", normalizedEnvironment),
+                                new Dictionary<string, object> { ["@DemandId"] = otherDemandId.Value },
+                                cancellationToken)
+                            .ConfigureAwait(false);
+
+                        if (otherRouting.Rows.Count > 0)
+                        {
+                            DataRow otherRow = SelectBestDemandRoutingRow(otherRouting);
+                            if (string.IsNullOrWhiteSpace(candidate.ChannelCode))
+                                candidate.ChannelCode = GetString(otherRow, "ChannelCode");
+                            if (string.IsNullOrWhiteSpace(candidate.ProductCode))
+                                candidate.ProductCode = GetString(otherRow, "ProductCode");
+                            if (string.IsNullOrWhiteSpace(candidate.ApplicationChannelCode))
+                                candidate.ApplicationChannelCode = GetString(otherRow, "ApplicationChannelCode");
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(candidate.ChannelCode) && !string.IsNullOrWhiteSpace(candidate.ProductCode))
+                            break;
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    Debug.WriteLine($"[PreActivationRouting] UCON sibling demand channel enrichment note: {ex.Message}");
+                }
+            }
+
             bool needsPremiumOrDates =
                 !candidate.GrossPremium.HasValue ||
                 (!candidate.FirstPaymentDate.HasValue && !candidate.PaymentDate.HasValue);
@@ -800,9 +916,9 @@ namespace AutoActivator.Services
 
             return table
                 .AsEnumerable()
-                .OrderByDescending(row => !string.IsNullOrWhiteSpace(GetString(row, "ProductCode")))
-                .ThenByDescending(row => !string.IsNullOrWhiteSpace(GetString(row, "ProcessCode")))
+                .OrderByDescending(row => !string.IsNullOrWhiteSpace(GetString(row, "ProcessCode")))
                 .ThenByDescending(row => !string.IsNullOrWhiteSpace(GetString(row, "ChannelCode")))
+                .ThenByDescending(row => !string.IsNullOrWhiteSpace(GetString(row, "ProductCode")))
                 .ThenByDescending(row => GetDecimal(row, "EliaContractId").HasValue)
                 .ThenByDescending(row => !string.IsNullOrWhiteSpace(GetString(row, "ContractNumber")))
                 .ThenByDescending(row => GetInt32(row, "PremiumSequence") ?? int.MinValue)
@@ -820,9 +936,9 @@ namespace AutoActivator.Services
 
             return table
                 .AsEnumerable()
-                .OrderByDescending(row => !string.IsNullOrWhiteSpace(GetString(row, "ProductCode")))
-                .ThenByDescending(row => !string.IsNullOrWhiteSpace(GetString(row, "ProcessCode")))
+                .OrderByDescending(row => !string.IsNullOrWhiteSpace(GetString(row, "ProcessCode")))
                 .ThenByDescending(row => !string.IsNullOrWhiteSpace(GetString(row, "ChannelCode")))
+                .ThenByDescending(row => !string.IsNullOrWhiteSpace(GetString(row, "ProductCode")))
                 .ThenByDescending(row => !string.IsNullOrWhiteSpace(GetString(row, "ApplicationChannelCode")))
                 .ThenByDescending(row => !string.IsNullOrWhiteSpace(GetString(row, "DemandStatus")))
                 .First();

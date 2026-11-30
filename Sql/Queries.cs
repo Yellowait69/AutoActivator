@@ -137,6 +137,28 @@ namespace AutoActivator.Sql
             QueriesByEnvironment.Clear();
         }
 
+        /// <summary>
+        /// Vérifie au démarrage l'intégrité complète des catalogues SQL pour D000 et Q000
+        /// (requêtes de pré-analyse/routage, extraction 32 tables LISA et 24 tables ELIA/Demand).
+        /// </summary>
+        public static void ValidateRequiredQueries()
+        {
+            foreach (string env in new[] { "D000", "Q000" })
+            {
+                ReadOnlyDictionary<string, string> catalog = GetQueries(env);
+                ValidateRequiredQueries(catalog);
+
+                foreach (string tableKey in LisaTables.Concat(EliaTables).Concat(EliaDemandTables))
+                {
+                    if (!catalog.TryGetValue(tableKey, out string? sql) || string.IsNullOrWhiteSpace(sql))
+                    {
+                        throw new InvalidOperationException(
+                            $"Table SQL d'extraction obligatoire absente du catalogue ({env}) : {tableKey}.");
+                    }
+                }
+            }
+        }
+
         private static ReadOnlyDictionary<string, string> BuildQueries(string envSuffix)
         {
             string environment = Settings.DbConfig.NormalizeEnvironment(envSuffix);
@@ -177,6 +199,7 @@ namespace AutoActivator.Sql
                 "GET_ELIA_PREMIUM_FUNDS_BY_CONTRACT_ID",
                 "GET_ELIA_PREMIUM_FUNDS_BY_DEMAND",
                 "GET_ELIA_PREMIUM_FUNDS_BY_CONTRACT",
+                "GET_ELIA_ALL_FUNDS_BY_UCON",
                 "GET_INTERNAL_ID",
                 "GET_ELIA_ID",
                 "GET_ELIA_DEMAND_IDS",
@@ -185,7 +208,8 @@ namespace AutoActivator.Sql
                 "GET_FULL_CONTEXT_BY_CONTRACT",
                 "BR23_LAST_FUND_MOVEMENT",
                 "BR23_NEW_FUND_MOVEMENT_FUNDS",
-                "FJ1.TB5UPRP"
+                "FJ1.TB5UPRP",
+                "FJ1.TB5UFML"
             };
 
             string[] missingKeys = requiredKeys
@@ -243,12 +267,17 @@ namespace AutoActivator.Sql
                 "TB5UGFF",
                 "AddendumSequence",
                 "FundCode",
-                "SecondaryFundCode");
+                "SecondaryFundCode",
+                "IT5UGFFDIAC");
 
             ValidateQueryContains(
                 queries,
                 "GET_PRE_ACTIVATION_ROUTING",
                 "ProductCode",
+                "ActiveFundFeatureCount",
+                "HistoricalFundFeatureCount",
+                "FormulaFeatureCount",
+                "TB5UFML",
                 "@DemandId");
 
             ValidateQueryContains(
@@ -274,12 +303,16 @@ namespace AutoActivator.Sql
             ValidateQueryContains(
                 queries,
                 "GET_FULL_CONTEXT_BY_DEMAND",
-                "IT5UPRPUBRU > 0");
+                "IT5UPRPUBRU > 0",
+                "ActiveFundFeatureCount",
+                "FormulaFeatureCount");
 
             ValidateQueryContains(
                 queries,
                 "GET_FULL_CONTEXT_BY_CONTRACT",
-                "IT5UPRPUBRU > 0");
+                "IT5UPRPUBRU > 0",
+                "ActiveFundFeatureCount",
+                "FormulaFeatureCount");
         }
 
         private static void ValidateQueryContains(

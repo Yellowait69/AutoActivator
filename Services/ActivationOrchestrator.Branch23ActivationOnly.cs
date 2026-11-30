@@ -10,13 +10,9 @@ using System.Threading.Tasks;
 namespace AutoActivator.Services
 {
     /// <summary>
-    /// Support for the Branch23ActivationOnly workflow.
+    /// Support for the unified B21/B23/C05 activation workflow.
     /// Jobs are submitted one at a time through the existing
     /// ProcessSubmitAndWaitAsync pipeline.
-    ///
-    /// Payment routing is supplied by the SQL activation plan:
-    /// Bank = 00382/8; Broker New Gen = 80819/H.
-    /// This partial class does not restrict Branch 23 to Bank.
     /// </summary>
     public sealed partial class ActivationOrchestrator
     {
@@ -26,8 +22,10 @@ namespace AutoActivator.Services
             TimeSpan.FromSeconds(3);
 
         /// <summary>
-        /// Authenticates and preloads JCL templates for the unified B21/B23 activation session.
+        /// Authenticates and preloads JCL templates for the unified activation session.
         /// No job is submitted by this method.
+        /// When <paramref name="preserveExistingSteps"/> is true (Passe 2 BrokerResumeFromD0),
+        /// existing pre-D0 steps recorded during Pass 1 are preserved on <paramref name="trace"/>.
         /// </summary>
         public Task PrepareUnifiedActivationSessionAsync(
             string username,
@@ -37,18 +35,27 @@ namespace AutoActivator.Services
             bool isBranch23,
             Action<string>? onProgress,
             ContractActivationTrace trace,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool preserveExistingSteps = false)
         {
             ArgumentNullException.ThrowIfNull(trace);
 
-            trace.Steps.Clear();
+            if (!preserveExistingSteps)
+            {
+                trace.Steps.Clear();
+                trace.StartTime = DateTime.Now;
+            }
+            else if (trace.StartTime == default)
+            {
+                trace.StartTime = DateTime.Now;
+            }
+
             _branch23ActivationSteps.Clear();
-            trace.StartTime = DateTime.Now;
             trace.FinalStatus = "RUNNING";
             trace.IsBranch23 = isBranch23;
 
             onProgress?.Invoke(
-                $"Preparing {(isBranch23 ? "Branche 23" : "Branche 21")} ESCWA session (CLASS={Config.Settings.ActivationAutomation.DefaultJclJobClass}).");
+                $"Preparing {(isBranch23 ? "Avec Fonds (B23/C05)" : "Sans Fonds (B21/C05)")} ESCWA session (CLASS={Config.Settings.ActivationAutomation.DefaultJclJobClass}).");
 
             return AuthenticateAndPreloadAsync(
                 username,
@@ -95,11 +102,6 @@ namespace AutoActivator.Services
                 ResolveGeneratedJobWithRetryAsync);
         }
 
-        /// <summary>
-        /// Creates the production job runner. Generated LI sub-jobs are resolved with
-        /// bounded retries. A parent job is never resubmitted when its child cannot be
-        /// correlated.
-        /// </summary>
         public IBranch23JobRunner CreateBranch23JobRunner(
             ContractActivationTrace trace,
             Action<string>? onProgress)
@@ -110,10 +112,6 @@ namespace AutoActivator.Services
                 ResolveGeneratedJobWithRetryAsync);
         }
 
-        /// <summary>
-        /// Creates a runner with an injected generated-job resolver.
-        /// This overload is retained for deterministic unit tests.
-        /// </summary>
         public IBranch23JobRunner CreateBranch23JobRunner(
             ContractActivationTrace trace,
             Action<string>? onProgress,
@@ -130,10 +128,6 @@ namespace AutoActivator.Services
                 resolveGeneratedJobNumberAsync);
         }
 
-        /// <summary>
-        /// Repeats the read-only ESCWA child lookup because generated LI jobs can
-        /// become visible shortly after the parent has already reached RC=0000.
-        /// </summary>
         private async Task<string> ResolveGeneratedJobWithRetryAsync(
             string parentJobNumber,
             string expectedChildJobName,
@@ -185,12 +179,10 @@ namespace AutoActivator.Services
                 catch (InvalidOperationException exception)
                     when (IsDeterministicGeneratedJobFailure(exception))
                 {
-                    // Ambiguous or contradictory correlation is not transient.
                     throw;
                 }
                 catch (Exception exception)
                 {
-                    // The lookup is read-only. ESCWA may expose the child later.
                     lastError = exception;
                 }
 
@@ -262,7 +254,7 @@ namespace AutoActivator.Services
             private readonly Func<string, string, CancellationToken, Task<string>>
                 _resolver;
 
-            private int _counter = 1;
+            private int _counter;
 
             public Branch23JobRunner(
                 ActivationOrchestrator owner,
@@ -277,6 +269,7 @@ namespace AutoActivator.Services
                 _onProgress = onProgress;
                 _resolver = resolver ??
                     throw new ArgumentNullException(nameof(resolver));
+                _counter = _trace.Steps.Count + 1;
             }
 
             public async Task<Branch23JobOutcome> RunAsync(
@@ -342,6 +335,7 @@ namespace AutoActivator.Services
                 };
 
                 _trace.Steps.Add(step);
+                _trace.LastExecutedJcl = normalizedJobName;
                 _owner._branch23ActivationSteps.Add(step);
 
                 await _owner.ProcessSubmitAndWaitAsync(
@@ -353,6 +347,10 @@ namespace AutoActivator.Services
                         token,
                         _resolver)
                     .ConfigureAwait(false);
+
+                _trace.LastExecutedJcl = effectiveSubJobName != "-"
+                    ? $"{normalizedJobName}->{effectiveSubJobName}"
+                    : normalizedJobName;
 
                 return new Branch23JobOutcome
                 {
@@ -400,9 +398,9 @@ namespace AutoActivator.Services
                     "LVPG22U" => "Phase 1: Financial Posting & Clearing (LVPG22U)",
                     "LI1J04D0" => "Phase 2: Core IMS Contract Activation (LI1J04D0 -> LI1J04D1)",
                     "LI1J04D2" => "Phase 2: Final IMS Synchronization (LI1J04D2 -> LI1J04D3)",
-                    "LVDQFG03" => $"Phase 3 (BR23): Fund Movement Creation Date N ({jobName} / {templateName})",
-                    "LVDQFG01" => $"Phase 3 (BR23): Fund Consolidation Date N+2 ({jobName} / {templateName})",
-                    "LVD1PE01" => $"Phase 3 (BR23): Accounting FP01 Date N+2 ({jobName} / {templateName})",
+                    "LVDQFG03" => $"Phase 3 (Fonds): Fund Movement Creation Date N ({jobName} / {templateName})",
+                    "LVDQFG01" => $"Phase 3 (Fonds): Fund Consolidation Date N+2 ({jobName} / {templateName})",
+                    "LVD1PE01" => $"Phase 3 (Fonds): Accounting FP01 Date N+2 ({jobName} / {templateName})",
                     _ => subJobName == "-" ? jobName : $"{jobName} -> {subJobName}"
                 };
             }
@@ -451,7 +449,7 @@ namespace AutoActivator.Services
                 _trace.Cmdpmt = command;
 
                 string diagnostic =
-                    $"BR23 payment route={businessChannel} | " +
+                    $"Payment route={businessChannel} | " +
                     $"BUCP={bucp} | CMDPMT={command}";
 
                 _trace.RoutingDiagnostic = string.IsNullOrWhiteSpace(

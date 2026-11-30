@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Threading;
 using AutoActivator.Config;
 using AutoActivator.Gui;
+using AutoActivator.Sql;
 
 namespace AutoActivator
 {
@@ -19,6 +20,8 @@ namespace AutoActivator
 
             try
             {
+                SqlQueries.ValidateRequiredQueries();
+
                 if (e.Args != null && e.Args.Any(arg =>
                         string.Equals(arg, "--cli", StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(arg, "-cli", StringComparison.OrdinalIgnoreCase)))

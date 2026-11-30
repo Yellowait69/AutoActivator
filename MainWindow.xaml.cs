@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Threading;
@@ -6,6 +7,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
 using AutoActivator.Config;
+using AutoActivator.Models;
 using AutoActivator.Services;
 using AutoActivator.Utils;
 
@@ -239,6 +241,23 @@ namespace AutoActivator.Gui
         }
 
         /// <summary>
+        /// Bascule vers le module d'Activation depuis l'Extraction SQL :
+        /// - Pré-charge les contrats PRÊT (ELIA SEUL) en lot Passe 1 sur le même environnement ;
+        /// - Synchronise les contrats BROKER PRÉ-D0 dans la file de reprise D0 (sans jamais relancer ADDPRCT).
+        /// </summary>
+        public async Task NavigateToActivationWithExtractedNonActiveAsync(
+            IReadOnlyList<ExtractionItem> eliaOnlyItems,
+            IReadOnlyList<ExtractionItem> brokerPreD0Items,
+            string env)
+        {
+            BtnMenu_Click(BtnActivation, new RoutedEventArgs());
+            if (ViewActivation != null)
+            {
+                await ViewActivation.LoadExtractedNonActiveBatchAsync(eliaOnlyItems, brokerPreD0Items, env);
+            }
+        }
+
+        /// <summary>
         /// Navigates directly to the Deep Comparison module and pre-fills the latest extracted CSV.
         /// </summary>
         public void NavigateToComparisonWithLatest(string? targetCsvPath)
@@ -298,6 +317,7 @@ namespace AutoActivator.Gui
             if (clickedButton == BtnActivation && ViewActivation != null && BtnActivation != null)
             {
                 ViewActivation.Visibility = Visibility.Visible;
+                ViewActivation.RefreshBrokerQueueForCurrentEnvironment();
                 BtnActivation.Background = ActiveNavBrush;
                 BtnActivation.Foreground = Brushes.White;
             }

@@ -6,10 +6,13 @@ namespace AutoActivator.Models
 {
     /// <summary>
     /// Trace complète de la résolution et de l'activation d'un contrat
-    /// (Branche 21 ou Branche 23).
+    /// (C01 B21/B23, C05 Sans/Avec Fonds, Banque et Broker en 2 passes).
     /// </summary>
     public sealed class ContractActivationTrace
     {
+        private ContractProductCategory _productCategory = ContractProductCategory.Unknown;
+        private DistributionChannel _distributionChannel = DistributionChannel.Unknown;
+
         public int RowNum { get; set; } = 1;
 
         public string RawInput { get; set; } = string.Empty;
@@ -43,6 +46,62 @@ namespace AutoActivator.Models
         public string PremiumGroupType { get; set; } = string.Empty;
 
         public int FundFeatureCount { get; set; }
+
+        public int HistoricalFundFeatureCount { get; set; }
+
+        public int FormulaFeatureCount { get; set; }
+
+        public ContractProductCategory ProductCategory
+        {
+            get => _productCategory != ContractProductCategory.Unknown
+                ? _productCategory
+                : ContractProfileClassifier.ResolveCategory(
+                    !string.IsNullOrWhiteSpace(ProcessCode) ? ProcessCode : Channel,
+                    ProductCode,
+                    FundFeatureCount,
+                    Branch23Funds,
+                    forceWithFunds: !ContractProfileClassifier.IsC05Process(!string.IsNullOrWhiteSpace(ProcessCode) ? ProcessCode : Channel) &&
+                                    (IsBranch23 ||
+                                     BranchClassification == ContractBranchClassification.Branch23 ||
+                                     BranchClassification == ContractBranchClassification.CompositeWithFunds));
+            set => _productCategory = value;
+        }
+
+        public DistributionChannel DistributionChannel
+        {
+            get => _distributionChannel != DistributionChannel.Unknown
+                ? _distributionChannel
+                : ContractProfileClassifier.ResolveDistributionChannel(
+                    PaymentChannel,
+                    BusinessChannel,
+                    EliaChannelCode,
+                    Bucp,
+                    Cmdpmt);
+            set => _distributionChannel = value;
+        }
+
+        public bool IsBrokerChannel => DistributionChannel == DistributionChannel.Broker;
+
+        public string CategoryDisplay =>
+            ProductCategory.ToDisplayBadge(!string.IsNullOrWhiteSpace(ProcessCode) ? ProcessCode : Channel);
+
+        public ContractExecutionLifecycleState LifecycleState { get; set; } =
+            ContractExecutionLifecycleState.Unknown;
+
+        public ActivationExecutionPhase ExecutionPhase { get; set; } =
+            ActivationExecutionPhase.StandardOrMixedPass;
+
+        public bool IsPausedBeforeD0 { get; set; }
+
+        public DateTime? PausedAt { get; set; }
+
+        public string LastExecutedJcl { get; set; } = "-";
+
+        public string NextPlannedJcl { get; set; } = "-";
+
+        public string PlannedJclSummary { get; set; } = string.Empty;
+
+        public IReadOnlyList<string> DeferredBrokerPostWebSteps { get; set; } = Array.Empty<string>();
 
         public ContractBranchClassification BranchClassification { get; set; } =
             ContractBranchClassification.Unknown;
@@ -109,12 +168,14 @@ namespace AutoActivator.Models
         public bool IsBranch23 { get; set; }
 
         public string BranchDisplay =>
-            IsBranch23 ||
-            BranchClassification == ContractBranchClassification.Branch23 ||
-            BranchClassification == ContractBranchClassification.CompositeWithFunds ||
-            FundFeatureCount > 0
-                ? "Branche 23"
-                : "Branche 21";
+            ProductCategory.IsC05()
+                ? CategoryDisplay
+                : IsBranch23 ||
+                  BranchClassification == ContractBranchClassification.Branch23 ||
+                  BranchClassification == ContractBranchClassification.CompositeWithFunds ||
+                  FundFeatureCount > 0
+                    ? "Branche 23"
+                    : "Branche 21";
 
         public string Branch23Source { get; set; } = "N/A";
 
@@ -158,9 +219,19 @@ namespace AutoActivator.Models
 
         public long TotalDurationMs { get; set; }
 
+        public bool IsPausedForBrokerWeb =>
+            IsPausedBeforeD0 ||
+            string.Equals(FinalStatus, "WAITING_BROKER_WEB", StringComparison.OrdinalIgnoreCase);
+
+        public bool IsMissingInScnttAfterD2 =>
+            string.Equals(FinalStatus, "MISSING_IN_SCNTT0_AFTER_D2", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(FailureStage, "MISSING_IN_SCNTT0_AFTER_D2", StringComparison.OrdinalIgnoreCase);
+
         public bool IsCompleted =>
             string.Equals(FinalStatus, "SUCCESS", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(FinalStatus, "ALREADY_ACTIVE", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(FinalStatus, "WAITING_BROKER_WEB", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(FinalStatus, "MISSING_IN_SCNTT0_AFTER_D2", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(FinalStatus, "FAILED", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(FinalStatus, "CANCELLED", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(FinalStatus, "PENDING_ASYNC_LISA_CREATION", StringComparison.OrdinalIgnoreCase);
@@ -175,7 +246,8 @@ namespace AutoActivator.Models
             string.Equals(FinalStatus, "CANCELLED", StringComparison.OrdinalIgnoreCase);
 
         public bool IsFailed =>
-            string.Equals(FinalStatus, "FAILED", StringComparison.OrdinalIgnoreCase);
+            string.Equals(FinalStatus, "FAILED", StringComparison.OrdinalIgnoreCase) ||
+            IsMissingInScnttAfterD2;
 
         public int SuccessfulStepsCount =>
             Steps?.Count(step => step.IsSuccess) ?? 0;
@@ -198,7 +270,9 @@ namespace AutoActivator.Models
             {
                 if (Steps == null || Steps.Count == 0)
                 {
-                    return "No JCL executed";
+                    return IsPausedForBrokerWeb
+                        ? $"Pause Web Broker avant {Display(NextPlannedJcl)} (0 JCL pré-D0)"
+                        : "No JCL executed";
                 }
 
                 int successful = Steps.Count(step => step.IsSuccess);
@@ -212,7 +286,12 @@ namespace AutoActivator.Models
 
                 string lastInformation = lastStep != null
                     ? $"{lastStep.JobName} ({lastStep.JobNum}: RC={lastStep.ReturnCode}, Status={lastStep.Status})"
-                    : "None";
+                    : (IsPausedForBrokerWeb ? "Pause avant D0" : "None");
+
+                if (IsPausedForBrokerWeb)
+                {
+                    return $"{successful}/{executable} pré-D0 OK, en attente Web avant {Display(NextPlannedJcl)} (dernier: {lastInformation})";
+                }
 
                 return $"{successful}/{executable} OK, {skipped} skipped, last: {lastInformation}";
             }
@@ -230,9 +309,12 @@ namespace AutoActivator.Models
                 $"JCL={Display(JclContract)}, " +
                 $"LISA={Display(LisaInternalId)}, " +
                 $"Product={Display(ProductCode)}, " +
-                $"Process={Display(Channel)}, " +
+                $"Process={Display(!string.IsNullOrWhiteSpace(ProcessCode) ? ProcessCode : Channel)}, " +
+                $"Category={CategoryDisplay} ({ProductCategory}), " +
                 $"EliaChannel={Display(EliaChannelCode)}, " +
                 $"BusinessChannel={Display(BusinessChannel)}, " +
+                $"DistributionChannel={DistributionChannel}, " +
+                $"Phase={ExecutionPhase}, " +
                 $"BUCP/CMDPMT={Display(Bucp)}/{Display(Cmdpmt)}, " +
                 $"RoutingRule={Display(RoutingRule)}, " +
                 $"RunDate={Display(RunDate)}, " +
@@ -241,6 +323,9 @@ namespace AutoActivator.Models
                 $"Branch={BranchDisplay} ({BranchClassification}), " +
                 $"BR23={IsBranch23}, " +
                 $"Status={FinalStatus}, " +
+                $"Lifecycle={LifecycleState}, " +
+                $"LastJcl={Display(LastExecutedJcl)}, " +
+                $"NextJcl={Display(NextPlannedJcl)}, " +
                 $"FailureStage={FailureStage}, " +
                 $"Duration={ElapsedDisplay}";
         }

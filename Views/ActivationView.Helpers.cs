@@ -7,8 +7,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
-using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -17,28 +17,96 @@ using System.Windows.Media;
 namespace AutoActivator.Gui.Views
 {
     /// <summary>
-    /// Helper, trace mapping, progress bar, and UI reading partial class for ActivationView.
+    /// Classe partielle de mapping temps réel, d'Upsert UI sans doublon, de barres de progression
+    /// et de lecture des paramètres d'entrée pour ActivationView.
     /// </summary>
     public partial class ActivationView
     {
-        private static ActivationHistoryItem CreateHistoryItem(ContractActivationTrace trace)
+        private static readonly SolidColorBrush BadgeBankBgBrush = CreateFrozenBrush("#EFF6FF");
+        private static readonly SolidColorBrush BadgeBankBorderBrush = CreateFrozenBrush("#BFDBFE");
+        private static readonly SolidColorBrush BadgeBankTextBrush = CreateFrozenBrush("#1E40AF");
+
+        private static readonly SolidColorBrush BadgeBrokerBgBrush = CreateFrozenBrush("#FEF3C7");
+        private static readonly SolidColorBrush BadgeBrokerBorderBrush = CreateFrozenBrush("#F59E0B");
+        private static readonly SolidColorBrush BadgeBrokerTextBrush = CreateFrozenBrush("#B45309");
+
+        private static readonly SolidColorBrush BadgeNeutralBgBrush = CreateFrozenBrush("#F1F5F9");
+        private static readonly SolidColorBrush BadgeNeutralBorderBrush = CreateFrozenBrush("#CBD5E1");
+        private static readonly SolidColorBrush BadgeNeutralTextBrush = CreateFrozenBrush("#334155");
+
+        private static readonly SolidColorBrush BadgeIndigoBgBrush = CreateFrozenBrush("#EEF2FF");
+        private static readonly SolidColorBrush BadgeIndigoBorderBrush = CreateFrozenBrush("#C7D2FE");
+        private static readonly SolidColorBrush BadgeIndigoTextBrush = CreateFrozenBrush("#4338CA");
+
+        private static readonly SolidColorBrush BadgeCyanBgBrush = CreateFrozenBrush("#ECFEFF");
+        private static readonly SolidColorBrush BadgeCyanBorderBrush = CreateFrozenBrush("#A5F3FC");
+        private static readonly SolidColorBrush BadgeCyanTextBrush = CreateFrozenBrush("#0E7490");
+
+        private static readonly SolidColorBrush BadgeVioletBgBrush = CreateFrozenBrush("#F5F3FF");
+        private static readonly SolidColorBrush BadgeVioletBorderBrush = CreateFrozenBrush("#DDD6FE");
+        private static readonly SolidColorBrush BadgeVioletTextBrush = CreateFrozenBrush("#6D28D9");
+
+        private static readonly SolidColorBrush BannerReadyBgBrush = CreateFrozenBrush("#F8FAFC");
+        private static readonly SolidColorBrush BannerReadyBorderBrush = CreateFrozenBrush("#CBD5E1");
+        private static readonly SolidColorBrush BannerBrokerBgBrush = CreateFrozenBrush("#FFFBEB");
+        private static readonly SolidColorBrush BannerBrokerBorderBrush = CreateFrozenBrush("#FCD34D");
+        private static readonly SolidColorBrush BannerErrorBgBrush = CreateFrozenBrush("#FEF2F2");
+        private static readonly SolidColorBrush BannerErrorBorderBrush = CreateFrozenBrush("#FECACA");
+        private static readonly SolidColorBrush BannerActiveBgBrush = CreateFrozenBrush("#F0FDF4");
+        private static readonly SolidColorBrush BannerActiveBorderBrush = CreateFrozenBrush("#BBF7D0");
+
+        private static SolidColorBrush CreateFrozenBrush(string hex)
         {
-            string statusDisplay = trace.FinalStatus switch
+            var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
+            if (brush.CanFreeze)
             {
-                "SUCCESS" => "SUCCESS",
-                "ALREADY_ACTIVE" => "ALREADY ACTIVE",
-                "CANCELLED" => "CANCELLED",
-                "PENDING_ASYNC_LISA_CREATION" => "PENDING ASYNC LISA CREATION",
-                _ => "FAILED"
-            };
+                brush.Freeze();
+            }
+            return brush;
+        }
 
-            string diagnosticSummary = statusDisplay == "SUCCESS"
-                ? trace.StepsSummary
-                : !string.IsNullOrWhiteSpace(trace.FailureReason)
-                    ? $"{trace.FailureStage}: {trace.FailureReason}"
-                    : trace.StepsSummary;
+        private static ActivationHistoryItem CreateHistoryItem(
+            ContractActivationTrace trace,
+            bool isUiIdle = true)
+        {
+            string normalizedFinal = (trace.FinalStatus ?? string.Empty).Trim().ToUpperInvariant();
 
-            string environment = NormalizeShortEnvironment(trace.Environment);
+            string statusDisplay;
+            if (trace.IsPausedForBrokerWeb || normalizedFinal == "WAITING_BROKER_WEB")
+            {
+                statusDisplay = "WAITING BROKER WEB";
+            }
+            else if (trace.IsMissingInScnttAfterD2 || normalizedFinal == "MISSING_IN_SCNTT0_AFTER_D2")
+            {
+                statusDisplay = "MISSING IN SCNTT0 AFTER D2";
+            }
+            else
+            {
+                statusDisplay = normalizedFinal switch
+                {
+                    "READY" => "READY",
+                    "PENDING" or "RUNNING" => "RUNNING",
+                    "SUCCESS" => "SUCCESS",
+                    "ALREADY_ACTIVE" => "ALREADY ACTIVE",
+                    "CANCELLED" => "CANCELLED",
+                    "PENDING_ASYNC_LISA_CREATION" => "PENDING ASYNC LISA CREATION",
+                    _ => trace.LifecycleState switch
+                    {
+                        ContractExecutionLifecycleState.Ready => "READY",
+                        ContractExecutionLifecycleState.PreAnalyzing or
+                        ContractExecutionLifecycleState.RunningPreD0 or
+                        ContractExecutionLifecycleState.RunningImsActivation or
+                        ContractExecutionLifecycleState.RunningFundsAndVni => "RUNNING",
+                        _ => "FAILED"
+                    }
+                };
+            }
+
+            string diagnosticSummary = BuildHumanDiagnosticMessage(trace, statusDisplay);
+
+            string shortEnv = NormalizeShortEnvironment(trace.Environment);
+            string fullEnv = shortEnv + "000";
+
             string productCode = string.IsNullOrWhiteSpace(trace.ProductCode)
                 ? "-"
                 : trace.ProductCode.Trim();
@@ -48,26 +116,51 @@ namespace AutoActivator.Gui.Views
                     ? trace.Channel.Trim()
                     : "-";
             string contractId = !IsMissingValue(trace.ResolvedContract)
-                ? trace.ResolvedContract
-                : trace.RawInput;
+                ? ContractNumberHelper.FormatDisplay372(trace.ResolvedContract)
+                : Display(trace.RawInput);
+            string jclContract = IsMissingValue(trace.JclContract) ? "-" : trace.JclContract.Trim();
+            string demandId = !IsMissingValue(trace.DemandId)
+                ? trace.DemandId.Trim()
+                : (trace.IsDemandId ? Display(trace.RawInput) : "-");
+
+            string logicalKey = BuildLogicalHistoryKey(
+                fullEnv,
+                jclContract,
+                contractId,
+                demandId,
+                trace.RawInput);
+
+            long durationMs = trace.TotalDurationMs;
+            if (durationMs <= 0 && statusDisplay == "RUNNING" && trace.StartTime != default)
+            {
+                durationMs = Math.Max(0, (long)(DateTime.Now - trace.StartTime).TotalMilliseconds);
+            }
+
+            string durationDisplay = FormatDurationReadable(durationMs, statusDisplay);
+            int rowOrder = trace.RowNum > 0 ? trace.RowNum : 999999;
 
             return new ActivationHistoryItem
             {
+                LogicalContractKey = logicalKey,
+                RowSortOrder = rowOrder,
                 RowNum = trace.RowNum > 0
                     ? trace.RowNum.ToString(CultureInfo.InvariantCulture)
                     : "Unit",
                 Time = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture),
-                Env = environment + "000",
-                InputId = trace.RawInput,
-                DemandId = !IsMissingValue(trace.DemandId) ? trace.DemandId : Display(trace.RawInput),
+                Env = fullEnv,
+                InputId = trace.RawInput ?? string.Empty,
+                DemandId = demandId,
+                DemandStatus = Display(trace.DemandStatus),
                 UconId = Display(trace.EliaUconId),
                 LisaId = Display(trace.LisaInternalId),
                 ContractId = contractId,
-                JclContract = IsMissingValue(trace.JclContract) ? "-" : trace.JclContract,
+                JclContract = jclContract,
                 ProductCode = productCode,
                 ProcessCode = processCode,
                 ChannelCode = Display(trace.EliaChannelCode),
                 BusinessChannel = ResolveBusinessChannelDisplay(trace),
+                DistributionChannel = trace.DistributionChannel,
+                ProductCategory = trace.ProductCategory,
                 Bucp = Display(trace.Bucp),
                 Cmdpmt = Display(trace.Cmdpmt),
                 RunDate = Display(trace.RunDate),
@@ -75,20 +168,116 @@ namespace AutoActivator.Gui.Views
                 Premium = NormalizePremiumDisplay(trace.RawPremium),
                 FundsSummary = FormatFundsSummary(trace),
                 IsBranch23 = trace.IsBranch23,
+                LastExecutedJcl = Display(trace.LastExecutedJcl),
+                NextPlannedJcl = Display(trace.NextPlannedJcl),
+                PlannedJclSummary = trace.PlannedJclSummary ?? string.Empty,
                 StepsInfo = string.IsNullOrWhiteSpace(trace.StepsSummary) ? "-" : trace.StepsSummary,
-                Duration = $"{trace.TotalDurationMs / 1000.0:F1}s",
+                DurationMs = durationMs,
+                Duration = durationDisplay,
                 Status = statusDisplay,
                 DiagnosticSummary = diagnosticSummary,
-                FullTrace = trace
+                RecommendedAction = trace.RecommendedAction ?? string.Empty,
+                FullTrace = trace,
+                IsUiIdle = isUiIdle
             };
+        }
+
+        private static string BuildHumanDiagnosticMessage(
+            ContractActivationTrace trace,
+            string statusDisplay)
+        {
+            return statusDisplay switch
+            {
+                "READY" => trace.IsBrokerChannel
+                    ? $"Prêt (Broker) — ⏸ Pause Web prévue avant LI1J04D0 · {trace.PlannedJclSummary}"
+                    : $"Prêt (Banque) — Séquence : {trace.PlannedJclSummary}",
+                "RUNNING" => trace.LifecycleState switch
+                {
+                    ContractExecutionLifecycleState.PreAnalyzing =>
+                        "Pré-analyse SQL ELIA / LISA en cours...",
+                    ContractExecutionLifecycleState.RunningPreD0 =>
+                        $"Exécution pré-D0 en cours ({Display(trace.LastExecutedJcl)})...",
+                    ContractExecutionLifecycleState.RunningImsActivation =>
+                        $"Activation IMS D0/D2 en cours ({Display(trace.LastExecutedJcl)})...",
+                    ContractExecutionLifecycleState.RunningFundsAndVni =>
+                        "Vérification VNI et consolidation des fonds (LVDQ) en cours...",
+                    _ => trace.Steps != null && trace.Steps.Count > 0
+                        ? trace.StepsSummary
+                        : "Exécution en cours..."
+                },
+                "WAITING BROKER WEB" =>
+                    $"⏸ En attente d'activation manuelle Web avant LI1J04D0 ({trace.StepsSummary})",
+                "MISSING IN SCNTT0 AFTER D2" =>
+                    "Absent de SCNTT0 après D2 — vérifier l'activation Web puis cliquer sur « Relancer D0 »",
+                "SUCCESS" =>
+                    $"Activé avec succès ({trace.StepsSummary})",
+                "ALREADY ACTIVE" =>
+                    !string.IsNullOrWhiteSpace(trace.FailureReason)
+                        ? trace.FailureReason
+                        : "Contrat déjà actif en LISA (LV.SCNTT0 État 4 — aucun JCL requis)",
+                "PENDING ASYNC LISA CREATION" =>
+                    "LI1J04D2 terminé — synchronisation asynchrone LISA en cours (ne pas rejouer D0/D2)",
+                "CANCELLED" =>
+                    !string.IsNullOrWhiteSpace(trace.FailureReason)
+                        ? trace.FailureReason
+                        : "Exécution annulée par l'opérateur",
+                _ => !string.IsNullOrWhiteSpace(trace.FailureReason)
+                    ? (!string.IsNullOrWhiteSpace(trace.FailureStage) && trace.FailureStage != "NONE"
+                        ? $"{trace.FailureStage}: {trace.FailureReason}"
+                        : trace.FailureReason)
+                    : trace.StepsSummary
+            };
+        }
+
+        private static string BuildLogicalHistoryKey(
+            string fullEnvironment,
+            string? jclContract,
+            string? contractFormatted,
+            string? demandId,
+            string? rawInput)
+        {
+            try
+            {
+                string contractCandidate = !IsMissingValue(jclContract) && jclContract != "-"
+                    ? jclContract!
+                    : (!IsMissingValue(contractFormatted) && contractFormatted != "-" ? contractFormatted! : string.Empty);
+
+                return BrokerPendingQueueService.BuildUniqueKey(
+                    fullEnvironment,
+                    contractCandidate,
+                    IsMissingValue(demandId) || demandId == "-" ? null : demandId,
+                    rawInput);
+            }
+            catch
+            {
+                return $"{fullEnvironment}::RAW::{(rawInput ?? Guid.NewGuid().ToString("N")).Trim().ToUpperInvariant()}";
+            }
+        }
+
+        private static string FormatDurationReadable(long durationMs, string statusDisplay)
+        {
+            if (durationMs <= 0)
+            {
+                return statusDisplay == "READY" ? "-" : "0.0s";
+            }
+
+            double totalSeconds = durationMs / 1000.0;
+            if (totalSeconds < 60.0)
+            {
+                return $"{totalSeconds:F1}s";
+            }
+
+            long minutes = durationMs / 60000;
+            double remSeconds = (durationMs % 60000) / 1000.0;
+            return $"{minutes}m {remSeconds:00}s";
         }
 
         private static string FormatFundsSummary(ContractActivationTrace trace)
         {
             string funds = trace.Branch23Funds != null && trace.Branch23Funds.Count > 0
-                ? string.Join(",", trace.Branch23Funds)
+                ? string.Join(", ", trace.Branch23Funds)
                 : trace.FundFeatureCount > 0
-                    ? $"BR23 ({trace.FundFeatureCount} fonds)"
+                    ? $"{trace.FundFeatureCount} fonds actif(s)"
                     : string.Empty;
 
             string mvtState = !IsMissingValue(trace.Branch23MovementState)
@@ -110,22 +299,7 @@ namespace AutoActivator.Gui.Views
                 return mvtState;
             }
 
-            return trace.IsBranch23 ? "BR23" : "-";
-        }
-
-        private static string BuildTraceKey(ContractActivationTrace trace)
-        {
-            string rowOrTimestamp = trace.RowNum > 0
-                ? trace.RowNum.ToString(CultureInfo.InvariantCulture)
-                : trace.StartTime.Ticks.ToString(CultureInfo.InvariantCulture);
-
-            return string.Join(
-                "|",
-                rowOrTimestamp,
-                trace.RawInput ?? string.Empty,
-                trace.DemandId ?? string.Empty,
-                trace.ResolvedContract ?? string.Empty,
-                trace.FinalStatus ?? string.Empty);
+            return trace.IsBranch23 ? "Avec fonds" : "-";
         }
 
         private static string EscapeCsv(string? value)
@@ -182,6 +356,25 @@ namespace AutoActivator.Gui.Views
             AddOverride(overrides, "DRUN", input.RunDateOverride);
             AddOverride(overrides, "AMOUNT", input.AmountOverride);
             return overrides;
+        }
+
+        private static string ComputeBatchPreAnalysisFingerprint(
+            string filePath,
+            string environment,
+            string cus,
+            ActivationInputMode inputMode,
+            IReadOnlyDictionary<string, string> overrides,
+            ActivationJobSelection jobSelection)
+        {
+            string fullPath = string.IsNullOrWhiteSpace(filePath) ? string.Empty : Path.GetFullPath(filePath);
+            DateTime writeUtc = File.Exists(fullPath) ? File.GetLastWriteTimeUtc(fullPath) : DateTime.MinValue;
+            string ovPart = string.Join(
+                ",",
+                overrides.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase)
+                         .Select(k => $"{k.Key}={k.Value}"));
+            string selPart = jobSelection.ToShortSummary(includeBranch23: true);
+
+            return $"{fullPath}|{writeUtc.Ticks}|{Settings.NormalizeEnvironmentSuffix(environment)}|{cus}|{inputMode}|{ovPart}|{selPart}";
         }
 
         private static void AddOverride(
@@ -279,6 +472,8 @@ namespace AutoActivator.Gui.Views
                 trace.Branch23Funds = new List<string>(plan.ResolvedFunds);
                 trace.Branch23FundsSource = plan.FundsSource;
             }
+            trace.ProductCategory = plan.ProductCategory;
+            trace.PlannedJclSummary = plan.PlannedJclSummary;
             trace.IsBranch23 = plan.IsBranch23;
             trace.BranchClassification = plan.BranchClassification != ContractBranchClassification.Unknown
                 ? plan.BranchClassification
@@ -323,6 +518,9 @@ namespace AutoActivator.Gui.Views
                 RunDate = plan.Drun,
                 RunDateSource = plan.RunDateSource,
                 FundFeatureCount = plan.FundFeatureCount,
+                ProductCategory = plan.ProductCategory,
+                ResolvedFunds = plan.ResolvedFunds != null ? plan.ResolvedFunds.ToList() : new List<string>(),
+                FundsSource = plan.FundsSource,
                 BranchClassification = plan.BranchClassification != ContractBranchClassification.Unknown
                     ? plan.BranchClassification
                     : (plan.IsBranch23
@@ -366,8 +564,12 @@ namespace AutoActivator.Gui.Views
             trace.FastCtrlDsn = input.Environment == "D"
                 ? "I0T.DB.CA.FIB.FASTCTRL"
                 : "I10.DB.CA.FIB.FASTCTRL";
-            trace.Channel = input.Process;
-            trace.ProcessCode = input.Process;
+            trace.Channel = input.InputMode == ActivationInputMode.SqlAutocomplete
+                ? string.Empty
+                : input.Process;
+            trace.ProcessCode = input.InputMode == ActivationInputMode.SqlAutocomplete
+                ? string.Empty
+                : input.Process;
             trace.Cus = input.Cus;
             trace.Bucp = string.IsNullOrWhiteSpace(input.Bucp)
                 ? string.Empty
@@ -384,16 +586,176 @@ namespace AutoActivator.Gui.Views
         private static string BuildRoutingStatusMessage(
             ActivationLookupResult lookup,
             string process,
-            bool isBranch23)
+            ContractProductCategory category)
         {
-            string branchLabel = isBranch23 ? "Branche 23" : "Branche 21";
             return
                 $"ELIA routing resolved. " +
                 $"Contract={Display(lookup.ContractNumber)}, " +
                 $"Product={Display(lookup.ProductCode)}, " +
                 $"Process={process}, " +
                 $"Channel={Display(lookup.ChannelCode)}, " +
-                $"Branche={branchLabel}.";
+                $"Catégorie={category.ToDisplayBadge(process)}.";
+        }
+
+        private void ApplySinglePreAnalysisVisuals(SingleInputPreAnalysisResult? analysis, string? loadingOrErrorText = null, bool isError = false)
+        {
+            if (BorderSinglePreAnalysis == null)
+            {
+                return;
+            }
+
+            if (analysis == null)
+            {
+                if (string.IsNullOrWhiteSpace(loadingOrErrorText))
+                {
+                    BorderSinglePreAnalysis.Visibility = Visibility.Collapsed;
+                    return;
+                }
+
+                BorderSinglePreAnalysis.Background = isError ? BannerErrorBgBrush : BannerReadyBgBrush;
+                BorderSinglePreAnalysis.BorderBrush = isError ? BannerErrorBorderBrush : BannerReadyBorderBrush;
+                TxtSinglePreHeadline.Text = loadingOrErrorText;
+                TxtSinglePreHeadline.Foreground = isError ? MainWindow.StatusErrorBrush : MainWindow.StatusDefaultBrush;
+                BdSingleChannelBadge.Visibility = Visibility.Collapsed;
+                BdSingleCategoryBadge.Visibility = Visibility.Collapsed;
+                BdSingleBrokerPauseTag.Visibility = Visibility.Collapsed;
+                TxtSinglePreMeta.Text = string.Empty;
+                TxtSinglePreJclSequence.Visibility = Visibility.Collapsed;
+                BorderSinglePreAnalysis.Visibility = Visibility.Visible;
+                return;
+            }
+
+            AutomaticActivationPlan plan = analysis.Plan;
+            bool found = analysis.Lookup.FoundInElia && !IsMissingValue(plan.ContractNumber);
+
+            if (!found)
+            {
+                BorderSinglePreAnalysis.Background = BannerErrorBgBrush;
+                BorderSinglePreAnalysis.BorderBrush = BannerErrorBorderBrush;
+                TxtSinglePreHeadline.Text = $"Introuvable sur {analysis.Environment} : {plan.Diagnostic}";
+                TxtSinglePreHeadline.Foreground = MainWindow.StatusErrorBrush;
+                BdSingleChannelBadge.Visibility = Visibility.Collapsed;
+                BdSingleCategoryBadge.Visibility = Visibility.Collapsed;
+                BdSingleBrokerPauseTag.Visibility = Visibility.Collapsed;
+                TxtSinglePreMeta.Text = string.Empty;
+                TxtSinglePreJclSequence.Visibility = Visibility.Collapsed;
+                BorderSinglePreAnalysis.Visibility = Visibility.Visible;
+                return;
+            }
+
+            string formatted372 = ContractNumberHelper.FormatDisplay372(plan.ContractNumber);
+            string demandPart = !IsMissingValue(plan.DemandId) ? $" · Demande {plan.DemandId}" : string.Empty;
+            TxtSinglePreHeadline.Text = $"Contrat {formatted372} (NO_CNT: {Display(plan.MainframeContractNumber)}){demandPart}";
+            TxtSinglePreHeadline.Foreground = MainWindow.StatusDefaultBrush;
+
+            // Badge Canal
+            if (analysis.DistributionChannel == DistributionChannel.Broker)
+            {
+                BdSingleChannelBadge.Background = BadgeBrokerBgBrush;
+                BdSingleChannelBadge.BorderBrush = BadgeBrokerBorderBrush;
+                TxtSingleChannelBadge.Foreground = BadgeBrokerTextBrush;
+                TxtSingleChannelBadge.Text = $"BROKER ({Display(plan.ChannelCode)} · {Display(plan.Bucp)}/{Display(plan.PaymentCommand)})";
+                BdSingleChannelBadge.Visibility = Visibility.Visible;
+            }
+            else if (analysis.DistributionChannel == DistributionChannel.Bank)
+            {
+                BdSingleChannelBadge.Background = BadgeBankBgBrush;
+                BdSingleChannelBadge.BorderBrush = BadgeBankBorderBrush;
+                TxtSingleChannelBadge.Foreground = BadgeBankTextBrush;
+                TxtSingleChannelBadge.Text = $"BANQUE ({Display(plan.ChannelCode)} · {Display(plan.Bucp)}/{Display(plan.PaymentCommand)})";
+                BdSingleChannelBadge.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                BdSingleChannelBadge.Background = BadgeNeutralBgBrush;
+                BdSingleChannelBadge.BorderBrush = BadgeNeutralBorderBrush;
+                TxtSingleChannelBadge.Foreground = BadgeNeutralTextBrush;
+                TxtSingleChannelBadge.Text = "CANAL INCONNU";
+                BdSingleChannelBadge.Visibility = Visibility.Visible;
+            }
+
+            // Badge Catégorie Produit
+            ApplyCategoryBadgeColors(
+                analysis.ProductCategory,
+                BdSingleCategoryBadge,
+                TxtSingleCategoryBadge,
+                $"{analysis.ProductCategory.ToDisplayBadge(plan.ProcessCode)}" +
+                (!IsMissingValue(plan.ProductCode) ? $" · {plan.ProductCode}" : string.Empty));
+            BdSingleCategoryBadge.Visibility = Visibility.Visible;
+
+            BdSingleBrokerPauseTag.Visibility =
+                analysis.WillPauseBeforeD0ForBrokerWeb && !analysis.IsAlreadyActive
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+
+            string fundsText = plan.ResolvedFunds != null && plan.ResolvedFunds.Count > 0
+                ? $" · Fonds: {string.Join(", ", plan.ResolvedFunds)}"
+                : string.Empty;
+
+            TxtSinglePreMeta.Text =
+                $"Prime {plan.GrossPremium:0.00} € · Date N {Display(plan.Drun)}{fundsText}";
+
+            if (analysis.IsAlreadyActive)
+            {
+                BorderSinglePreAnalysis.Background = BannerActiveBgBrush;
+                BorderSinglePreAnalysis.BorderBrush = BannerActiveBorderBrush;
+                TxtSinglePreJclSequence.Text =
+                    "✓ Contrat déjà actif en LISA (LV.SCNTT0 État 4) — utilisez Skip Prime uniquement en cas de rejeu explicite.";
+            }
+            else if (analysis.HasBlockingIssues)
+            {
+                BorderSinglePreAnalysis.Background = BannerErrorBgBrush;
+                BorderSinglePreAnalysis.BorderBrush = BannerErrorBorderBrush;
+                string reasons = string.Join(" | ", analysis.ValidationIssues.Where(i => i.IsBlocking).Select(i => i.Message));
+                TxtSinglePreJclSequence.Text = $"⚠ Validation bloquante : {reasons}";
+            }
+            else if (analysis.WillPauseBeforeD0ForBrokerWeb)
+            {
+                BorderSinglePreAnalysis.Background = BannerBrokerBgBrush;
+                BorderSinglePreAnalysis.BorderBrush = BannerBrokerBorderBrush;
+                TxtSinglePreJclSequence.Text = $"Séquence prévue : {analysis.JclDecision.PlannedSequenceSummary}";
+            }
+            else
+            {
+                BorderSinglePreAnalysis.Background = BannerReadyBgBrush;
+                BorderSinglePreAnalysis.BorderBrush = BannerReadyBorderBrush;
+                TxtSinglePreJclSequence.Text = $"Séquence prévue : {analysis.JclDecision.PlannedSequenceSummary}";
+            }
+
+            TxtSinglePreJclSequence.Visibility = Visibility.Visible;
+            BorderSinglePreAnalysis.Visibility = Visibility.Visible;
+        }
+
+        private static void ApplyCategoryBadgeColors(
+            ContractProductCategory category,
+            Border border,
+            TextBlock textBlock,
+            string text)
+        {
+            textBlock.Text = text;
+            switch (category)
+            {
+                case ContractProductCategory.C01_Branch23:
+                    border.Background = BadgeIndigoBgBrush;
+                    border.BorderBrush = BadgeIndigoBorderBrush;
+                    textBlock.Foreground = BadgeIndigoTextBrush;
+                    break;
+                case ContractProductCategory.C05_WithoutFunds:
+                    border.Background = BadgeCyanBgBrush;
+                    border.BorderBrush = BadgeCyanBorderBrush;
+                    textBlock.Foreground = BadgeCyanTextBrush;
+                    break;
+                case ContractProductCategory.C05_WithFunds:
+                    border.Background = BadgeVioletBgBrush;
+                    border.BorderBrush = BadgeVioletBorderBrush;
+                    textBlock.Foreground = BadgeVioletTextBrush;
+                    break;
+                default:
+                    border.Background = BadgeNeutralBgBrush;
+                    border.BorderBrush = BadgeNeutralBorderBrush;
+                    textBlock.Foreground = BadgeNeutralTextBrush;
+                    break;
+            }
         }
 
         // =============================================================
@@ -536,7 +898,7 @@ namespace AutoActivator.Gui.Views
                     ? trace.RawInput
                     : "-";
 
-            string detail = $"{contractLabel} ({trace.BranchDisplay}) — {liveMessage}";
+            string detail = $"{contractLabel} ({trace.CategoryDisplay}) — {liveMessage}";
             string normalizedStatus = string.IsNullOrWhiteSpace(status)
                 ? "RUNNING"
                 : status.Trim().ToUpperInvariant();
@@ -590,7 +952,7 @@ namespace AutoActivator.Gui.Views
                 _progressController.Report(
                     0,
                     Math.Max(1, _batchPlannedCount),
-                    $"Lot prêt : {_batchPlannedCount} contrat(s) détecté(s) — démarrage des activations...",
+                    $"Lot prêt : {_batchPlannedCount} contrat(s) — exécution prioritaire Broker puis Banque...",
                     showEta: true,
                     processedDisplay: "0",
                     plannedDisplay: _batchPlannedCount.ToString(CultureInfo.InvariantCulture));
@@ -629,10 +991,9 @@ namespace AutoActivator.Gui.Views
                 plannedDisplay: _batchPlannedCount.ToString(CultureInfo.InvariantCulture));
 
             mainWindow.TxtStatus.Text =
-                $"Batch progress: {_batchProcessedCount}/" +
-                $"{_batchPlannedCount} completed, {remaining} remaining. " +
-                $"Excel Row={progress.RowNum}, Current={currentIdentifier}, Product={product}, " +
-                $"Process={process}, Branche={progress.BranchDisplay}.";
+                $"Progression : {_batchProcessedCount}/" +
+                $"{_batchPlannedCount} traités ({remaining} restant(s)). " +
+                $"Ligne={progress.RowNum}, Contrat={currentIdentifier}, Profil={progress.BranchDisplay}.";
             mainWindow.TxtStatus.Foreground = MainWindow.StatusDefaultBrush;
         }
 
@@ -752,6 +1113,9 @@ namespace AutoActivator.Gui.Views
             return "Q";
         }
 
+        private string GetSelectedEnvironmentSuffix() =>
+            GetSelectedEnvironment() + "000";
+
         private string GetSelectedProcessOverride()
         {
             if (CmbActChannel?.SelectedItem is ComboBoxItem item)
@@ -857,7 +1221,7 @@ namespace AutoActivator.Gui.Views
                     CultureInfo.InvariantCulture,
                     out decimal amount))
             {
-                return "0";
+                return "0.00";
             }
 
             return amount.ToString("0.00", CultureInfo.InvariantCulture);
@@ -884,7 +1248,7 @@ namespace AutoActivator.Gui.Views
                 return "Q";
             }
 
-            return "D";
+            return "Q";
         }
 
         private static bool IsMissingValue(string? value)
@@ -947,11 +1311,31 @@ namespace AutoActivator.Gui.Views
 
         private void SetAllActivationButtons(bool running)
         {
+            _isOperationRunning = running;
+            bool idle = !running;
+
             if (BtnCancelSingleAct != null) BtnCancelSingleAct.IsEnabled = running;
-            if (BtnRunSingleAct != null) BtnRunSingleAct.IsEnabled = !running;
-            if (BtnSkipPrimeSingleAct != null) BtnSkipPrimeSingleAct.IsEnabled = !running;
-            if (BtnRunBatchAct != null) BtnRunBatchAct.IsEnabled = !running;
-            if (BtnSkipPrimeBatchAct != null) BtnSkipPrimeBatchAct.IsEnabled = !running;
+            if (BtnRunSingleAct != null) BtnRunSingleAct.IsEnabled = idle;
+            if (BtnSkipPrimeSingleAct != null) BtnSkipPrimeSingleAct.IsEnabled = idle;
+            if (BtnPreviewBatchAct != null) BtnPreviewBatchAct.IsEnabled = idle;
+            if (BtnBrowseActCsv != null) BtnBrowseActCsv.IsEnabled = idle;
+            if (BtnRunBatchAct != null) BtnRunBatchAct.IsEnabled = idle;
+            if (BtnSkipPrimeBatchAct != null) BtnSkipPrimeBatchAct.IsEnabled = idle;
+            if (CmbActEnv != null) CmbActEnv.IsEnabled = idle;
+            if (CmbActivationInputMode != null) CmbActivationInputMode.IsEnabled = idle;
+            if (BtnSwitchToOtherBrokerEnv != null) BtnSwitchToOtherBrokerEnv.IsEnabled = idle;
+
+            foreach (ActivationHistoryItem row in ActivationHistory)
+            {
+                row.IsUiIdle = idle;
+            }
+
+            foreach (BrokerQueueItemViewModel qItem in BrokerQueueItems)
+            {
+                qItem.IsUiIdle = idle;
+            }
+
+            UpdateBrokerQueueActionButtonsState();
         }
 
         private sealed class SingleActivationInput

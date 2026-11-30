@@ -96,7 +96,7 @@ namespace AutoActivator.Services
 
                 bool needsUconCompletion =
                     IsMissingValue(result.ContractNumber) ||
-                    !result.HasPremium ||
+                    (!result.HasPremium && !ContractProfileClassifier.IsC05Process(result.ProcessCode)) ||
                     IsMissingValue(result.ProductCode) ||
                     IsMissingValue(result.ProcessCode) ||
                     IsMissingValue(result.ChannelCode);
@@ -112,7 +112,7 @@ namespace AutoActivator.Services
 
                 bool hasCompleteRoutingContext =
                     !IsMissingValue(result.ContractNumber) &&
-                    !IsMissingValue(result.ProductCode) &&
+                    (!IsMissingValue(result.ProductCode) || ContractProfileClassifier.IsC05Process(result.ProcessCode)) &&
                     !IsMissingValue(result.ProcessCode) &&
                     !IsMissingValue(result.ChannelCode) &&
                     (result.PaymentDate.HasValue || result.FirstPaymentDate.HasValue || result.ContractStartDate.HasValue || result.DemandCreationDate.HasValue);
@@ -377,6 +377,7 @@ namespace AutoActivator.Services
                         .ConfigureAwait(false);
                     foreach (DataRow row in uconTable.Rows)
                     {
+                        result.ContractStartDate ??= GetNullableDateTime(row, "IT5UCONDDEB");
                         string? refExn = GetString(row, "IT5UCONLREFEXN");
                         if (!string.IsNullOrWhiteSpace(refExn))
                         {
@@ -490,41 +491,40 @@ namespace AutoActivator.Services
                     }
                 }
 
-                if (result.FundFeatureCount == 0)
+                if (!result.FundFeatureCountEvaluated && result.FundFeatureCount == 0)
                 {
-                    int uconFundCount = 0;
-                    if (SqlQueries.ContainsQuery("FJ1.TB5UGFF", environment))
+                    int activeUconFunds = 0;
+                    if (SqlQueries.ContainsQuery("GET_ELIA_ALL_FUNDS_BY_UCON", environment))
                     {
-                        using DataTable gffTable = await database
-                            .GetDataAsync(SqlQueries.GetQuery("FJ1.TB5UGFF", environment), eliaParams, token)
+                        using DataTable activeFundsTable = await database
+                            .GetDataAsync(SqlQueries.GetQuery("GET_ELIA_ALL_FUNDS_BY_UCON", environment), eliaParams, token)
                             .ConfigureAwait(false);
-                        foreach (DataRow row in gffTable.Rows)
+                        activeUconFunds = activeFundsTable.Rows.Count;
+                    }
+
+                    if (activeUconFunds == 0 && SqlQueries.ContainsQuery("FJ1.TB5UFML", environment))
+                    {
+                        using DataTable fmlTable = await database
+                            .GetDataAsync(SqlQueries.GetQuery("FJ1.TB5UFML", environment), eliaParams, token)
+                            .ConfigureAwait(false);
+                        result.FormulaFeatureCount = Math.Max(result.FormulaFeatureCount, fmlTable.Rows.Count);
+                        IReadOnlyList<EliaFundFeature> fmlActive =
+                            PreActivationRoutingService.ExtractActiveFormulaFundFeatures(fmlTable);
+                        activeUconFunds += fmlActive.Count;
+                        foreach (EliaFundFeature f in fmlActive)
                         {
-                            if (!string.IsNullOrWhiteSpace(GetString(row, "IT5UGFFCFND")) ||
-                                !string.IsNullOrWhiteSpace(GetString(row, "IT5UGFFCFNDDSI")))
-                            {
-                                uconFundCount++;
-                            }
+                            if (!string.IsNullOrWhiteSpace(f.NormalizedFundCode))
+                                result.ResolvedFunds.Add(f.NormalizedFundCode);
+                        }
+                        if (result.ResolvedFunds.Count > 0 && string.IsNullOrWhiteSpace(result.FundsSource))
+                        {
+                            result.FundsSource = "ELIA TB5UFML";
                         }
                     }
 
-                    if (SqlQueries.ContainsQuery("FJ1.TB5UPRF", environment))
+                    if (activeUconFunds > 0)
                     {
-                        using DataTable prfTable = await database
-                            .GetDataAsync(SqlQueries.GetQuery("FJ1.TB5UPRF", environment), eliaParams, token)
-                            .ConfigureAwait(false);
-                        foreach (DataRow row in prfTable.Rows)
-                        {
-                            if (!string.IsNullOrWhiteSpace(GetString(row, "IT5UPRFCFND")))
-                            {
-                                uconFundCount++;
-                            }
-                        }
-                    }
-
-                    if (uconFundCount > 0)
-                    {
-                        result.FundFeatureCount = uconFundCount;
+                        result.FundFeatureCount = activeUconFunds;
                     }
                 }
 
@@ -555,8 +555,14 @@ namespace AutoActivator.Services
                         if (dRoutingTable.Rows.Count > 0)
                         {
                             DataRow dRow = dRoutingTable.Rows[0];
+                            string? rowProcess = GetString(dRow, "ProcessCode");
                             AssignNormalizedIfMissing(result.ProductCode, GetString(dRow, "ProductCode"), v => result.ProductCode = v);
-                            AssignNormalizedIfMissing(result.ProcessCode, GetString(dRow, "ProcessCode"), v => result.ProcessCode = v);
+                            if (IsMissingValue(result.ProcessCode) &&
+                                !string.IsNullOrWhiteSpace(rowProcess) &&
+                                PreActivationRoutingService.IsSupportedActivationProcess(rowProcess))
+                            {
+                                result.ProcessCode = rowProcess.Trim().ToUpperInvariant();
+                            }
                             AssignNormalizedIfMissing(result.ChannelCode, GetString(dRow, "ChannelCode"), v => result.ChannelCode = v);
                             AssignNormalizedIfMissing(result.ApplicationChannelCode, GetString(dRow, "ApplicationChannelCode"), v => result.ApplicationChannelCode = v);
                             AssignNormalizedIfMissing(result.DemandStatus, GetString(dRow, "DemandStatus"), v => result.DemandStatus = v);
@@ -602,18 +608,50 @@ namespace AutoActivator.Services
                             new Dictionary<string, object> { ["@DemandId"] = numericDemandId },
                             token)
                         .ConfigureAwait(false);
-                    if (demandCountTable.Rows.Count > 0 &&
-                        demandCountTable.Columns.Contains("FundFeatureCount") &&
-                        demandCountTable.Rows[0]["FundFeatureCount"] != DBNull.Value &&
-                        int.TryParse(
-                            demandCountTable.Rows[0]["FundFeatureCount"]?.ToString(),
-                            NumberStyles.Integer,
-                            CultureInfo.InvariantCulture,
-                            out int demandFundCount) &&
-                        demandFundCount > 0)
+                    if (demandCountTable.Rows.Count > 0)
                     {
-                        result.FundFeatureCount = demandFundCount;
-                        return;
+                        DataRow cntRow = demandCountTable.Rows[0];
+                        string countCol = demandCountTable.Columns.Contains("ActiveFundFeatureCount")
+                            ? "ActiveFundFeatureCount"
+                            : "FundFeatureCount";
+                        if (demandCountTable.Columns.Contains(countCol) &&
+                            cntRow[countCol] != DBNull.Value &&
+                            int.TryParse(
+                                cntRow[countCol]?.ToString(),
+                                NumberStyles.Integer,
+                                CultureInfo.InvariantCulture,
+                                out int demandFundCount))
+                        {
+                            result.FundFeatureCount = Math.Max(result.FundFeatureCount, demandFundCount);
+                            result.FundFeatureCountEvaluated = true;
+                        }
+
+                        if (demandCountTable.Columns.Contains("HistoricalFundFeatureCount") &&
+                            cntRow["HistoricalFundFeatureCount"] != DBNull.Value &&
+                            int.TryParse(
+                                cntRow["HistoricalFundFeatureCount"]?.ToString(),
+                                NumberStyles.Integer,
+                                CultureInfo.InvariantCulture,
+                                out int histCount))
+                        {
+                            result.HistoricalFundFeatureCount = Math.Max(result.HistoricalFundFeatureCount, histCount);
+                        }
+
+                        if (demandCountTable.Columns.Contains("FormulaFeatureCount") &&
+                            cntRow["FormulaFeatureCount"] != DBNull.Value &&
+                            int.TryParse(
+                                cntRow["FormulaFeatureCount"]?.ToString(),
+                                NumberStyles.Integer,
+                                CultureInfo.InvariantCulture,
+                                out int fmlCount))
+                        {
+                            result.FormulaFeatureCount = Math.Max(result.FormulaFeatureCount, fmlCount);
+                        }
+
+                        if (result.FundFeatureCount > 0)
+                        {
+                            return;
+                        }
                     }
                 }
 
@@ -647,6 +685,7 @@ namespace AutoActivator.Services
                 {
                     result.FundFeatureCount = count;
                 }
+                result.FundFeatureCountEvaluated = true;
             }
             catch (OperationCanceledException)
             {
@@ -718,7 +757,9 @@ namespace AutoActivator.Services
             result.FirstPaymentDate = routing.FirstPaymentDate;
             result.PaymentDate = routing.PaymentDate;
             result.DemandCreationDate = routing.DemandCreationDate;
-            result.FundFeatureCount = routing.FundFeatureCount;
+            result.FundFeatureCount = routing.ActiveFundFeatureCount;
+            result.HistoricalFundFeatureCount = routing.HistoricalFundFeatureCount;
+            result.FormulaFeatureCount = routing.FormulaFeatureCount;
             result.FundFeatureCountEvaluated = true;
             if (routing.DistinctFundCodes != null && routing.DistinctFundCodes.Count > 0)
             {
@@ -730,9 +771,11 @@ namespace AutoActivator.Services
                     .ToList();
                 result.FundsSource = "ELIA TB5UGFF/TB5UPRF";
             }
+            result.ProductCategory = routing.ProductCategory;
             result.BranchClassification = routing.BranchClassification;
             result.BranchDetectionSource = routing.BranchDetectionSource;
             result.BranchDetectionReason = routing.BranchDetectionReason;
+            result.PlannedJclSummary = routing.PlannedJclSummary;
             result.RoutingStatus = routing.RoutingStatus;
             result.RoutingDiagnostic = routing.RoutingDiagnostic;
             result.DbDiagnosticStatus = BuildLookupDiagnosticStatus(routing);
@@ -779,6 +822,7 @@ namespace AutoActivator.Services
                 $"Contract={result.ContractNumber}, " +
                 $"Product={DisplayValue(result.ProductCode)}, " +
                 $"Process={DisplayValue(result.ProcessCode)}, " +
+                $"Category={result.CategoryDisplay}, " +
                 $"Channel={DisplayValue(result.ChannelCode)}, " +
                 $"Branch={result.BranchDisplay} ({result.BranchClassification}), " +
                 $"Status={result.RoutingStatus}.");
@@ -819,9 +863,9 @@ namespace AutoActivator.Services
                 }
 
                 DataRow row = table.AsEnumerable()
-                    .OrderByDescending(r => HasColumnValue(r, "ProductCode"))
-                    .ThenByDescending(r => HasColumnValue(r, "ProcessCode"))
+                    .OrderByDescending(r => HasColumnValue(r, "ProcessCode"))
                     .ThenByDescending(r => HasColumnValue(r, "ChannelCode"))
+                    .ThenByDescending(r => HasColumnValue(r, "ProductCode"))
                     .ThenByDescending(r => HasColumnValue(r, "ApplicationChannelCode"))
                     .First();
 
@@ -848,7 +892,7 @@ namespace AutoActivator.Services
 
                 result.FoundInElia = true;
 
-                if (!string.IsNullOrWhiteSpace(result.ProductCode) &&
+                if (!string.IsNullOrWhiteSpace(result.ProcessCode) &&
                     (string.IsNullOrWhiteSpace(result.DbDiagnosticStatus) ||
                      result.DbDiagnosticStatus.Contains("PRODUCT", StringComparison.OrdinalIgnoreCase) ||
                      result.DbDiagnosticStatus.Contains("DEMAND NOT FOUND", StringComparison.OrdinalIgnoreCase)))
@@ -907,7 +951,9 @@ namespace AutoActivator.Services
             result.FirstPaymentDate ??= routing.FirstPaymentDate;
             result.PaymentDate ??= routing.PaymentDate;
             result.DemandCreationDate ??= routing.DemandCreationDate;
-            result.FundFeatureCount = Math.Max(result.FundFeatureCount, routing.FundFeatureCount);
+            result.FundFeatureCount = routing.ActiveFundFeatureCount;
+            result.HistoricalFundFeatureCount = Math.Max(result.HistoricalFundFeatureCount, routing.HistoricalFundFeatureCount);
+            result.FormulaFeatureCount = Math.Max(result.FormulaFeatureCount, routing.FormulaFeatureCount);
             result.FundFeatureCountEvaluated = true;
             if (result.ResolvedFunds.Count == 0 &&
                 routing.DistinctFundCodes != null &&
@@ -921,13 +967,11 @@ namespace AutoActivator.Services
                     .ToList();
                 result.FundsSource = "ELIA TB5UGFF/TB5UPRF";
             }
-            if (routing.BranchClassification == ContractBranchClassification.Branch23 ||
-                result.BranchClassification != ContractBranchClassification.Branch23)
-            {
-                result.BranchClassification = routing.BranchClassification;
-                result.BranchDetectionSource = routing.BranchDetectionSource;
-                result.BranchDetectionReason = routing.BranchDetectionReason;
-            }
+            result.ProductCategory = routing.ProductCategory;
+            result.BranchClassification = routing.BranchClassification;
+            result.BranchDetectionSource = routing.BranchDetectionSource;
+            result.BranchDetectionReason = routing.BranchDetectionReason;
+            result.PlannedJclSummary = routing.PlannedJclSummary;
             result.RoutingStatus = routing.RoutingStatus;
             result.RoutingDiagnostic = routing.RoutingDiagnostic;
             result.DbDiagnosticStatus = BuildLookupDiagnosticStatus(routing);
@@ -938,6 +982,11 @@ namespace AutoActivator.Services
         {
             if (routing.RoutingStatus == PreActivationRoutingStatus.Ready)
             {
+                if (ContractProfileClassifier.IsC05Process(routing.ProcessCode))
+                {
+                    return "OK";
+                }
+
                 return routing.HasPremium ? "OK" : "ELIA FOUND - PREMIUM NOT FOUND";
             }
 
@@ -960,12 +1009,13 @@ namespace AutoActivator.Services
             string environment,
             CancellationToken token)
         {
-            bool likelyBranch23 =
+            bool isC05 = ContractProfileClassifier.IsC05Process(result.ProcessCode);
+            bool shouldProbeFunds =
                 result.FundFeatureCount > 0 ||
-                result.IsBranch23 == true ||
-                Settings.PreActivationRouting.IsKnownBranch23Product(result.ProductCode);
+                result.FormulaFeatureCount > 0 ||
+                (!isC05 && (result.IsBranch23 == true || Settings.PreActivationRouting.IsKnownBranch23Product(result.ProductCode)));
 
-            if (!likelyBranch23 ||
+            if (!shouldProbeFunds ||
                 result.ResolvedFunds.Count > 0 ||
                 IsMissingValue(result.EliaUconId) ||
                 !decimal.TryParse(
@@ -999,6 +1049,24 @@ namespace AutoActivator.Services
                     if (!string.IsNullOrWhiteSpace(secondary))
                     {
                         funds.Add(secondary.Trim().ToUpperInvariant());
+                    }
+                }
+
+                if (funds.Count == 0 &&
+                    result.FormulaFeatureCount > 0 &&
+                    SqlQueries.ContainsQuery("FJ1.TB5UFML", environment))
+                {
+                    using DataTable fmlTable = await database.GetDataAsync(
+                            SqlQueries.GetQuery("FJ1.TB5UFML", environment),
+                            new Dictionary<string, object> { ["@EliaId"] = numericUconId },
+                            token)
+                        .ConfigureAwait(false);
+                    foreach (EliaFundFeature fmlFeature in PreActivationRoutingService.ExtractActiveFormulaFundFeatures(fmlTable))
+                    {
+                        if (!string.IsNullOrWhiteSpace(fmlFeature.NormalizedFundCode))
+                        {
+                            funds.Add(fmlFeature.NormalizedFundCode);
+                        }
                     }
                 }
 
@@ -1161,18 +1229,44 @@ namespace AutoActivator.Services
             result.PaymentDate ??= GetNullableDateTime(row, "PaymentDate");
             result.DemandCreationDate ??= GetNullableDateTime(row, "DemandCreationDate");
 
-            if (row.Table.Columns.Contains("FundFeatureCount"))
+            string activeCountCol = row.Table.Columns.Contains("ActiveFundFeatureCount")
+                ? "ActiveFundFeatureCount"
+                : "FundFeatureCount";
+
+            if (row.Table.Columns.Contains(activeCountCol))
             {
                 result.FundFeatureCountEvaluated = true;
-                if (row["FundFeatureCount"] != DBNull.Value &&
+                if (row[activeCountCol] != DBNull.Value &&
                     int.TryParse(
-                        row["FundFeatureCount"]?.ToString(),
+                        row[activeCountCol]?.ToString(),
                         NumberStyles.Integer,
                         CultureInfo.InvariantCulture,
                         out int fundCount))
                 {
                     result.FundFeatureCount = Math.Max(result.FundFeatureCount, fundCount);
                 }
+            }
+
+            if (row.Table.Columns.Contains("HistoricalFundFeatureCount") &&
+                row["HistoricalFundFeatureCount"] != DBNull.Value &&
+                int.TryParse(
+                    row["HistoricalFundFeatureCount"]?.ToString(),
+                    NumberStyles.Integer,
+                    CultureInfo.InvariantCulture,
+                    out int histCount))
+            {
+                result.HistoricalFundFeatureCount = Math.Max(result.HistoricalFundFeatureCount, histCount);
+            }
+
+            if (row.Table.Columns.Contains("FormulaFeatureCount") &&
+                row["FormulaFeatureCount"] != DBNull.Value &&
+                int.TryParse(
+                    row["FormulaFeatureCount"]?.ToString(),
+                    NumberStyles.Integer,
+                    CultureInfo.InvariantCulture,
+                    out int fmlCount))
+            {
+                result.FormulaFeatureCount = Math.Max(result.FormulaFeatureCount, fmlCount);
             }
 
             if (string.IsNullOrWhiteSpace(result.DbDiagnosticStatus))
@@ -1244,10 +1338,6 @@ namespace AutoActivator.Services
                     token)
                 .ConfigureAwait(false);
 
-            result.DbDiagnosticStatus = result.RawPremium != "0"
-                ? "OK (FALLBACK)"
-                : "CONTRACT FOUND - PREMIUM NOT FOUND";
-
             if (IsMissingValue(result.EliaUconId) || IsMissingValue(result.DemandId))
             {
                 try
@@ -1301,6 +1391,11 @@ namespace AutoActivator.Services
 
             await TryCompleteDirectDemandRoutingAsync(result, environment, token)
                 .ConfigureAwait(false);
+
+            result.DbDiagnosticStatus =
+                result.RawPremium != "0" || ContractProfileClassifier.IsC05Process(result.ProcessCode)
+                    ? "OK (FALLBACK)"
+                    : "CONTRACT FOUND - PREMIUM NOT FOUND";
         }
 
         public async Task<string?> GetContractFromDemandAsync(
@@ -1484,8 +1579,33 @@ namespace AutoActivator.Services
                 }
             }
 
-            // Classification Branche 21 / Branche 23 automatique
-            if (Settings.PreActivationRouting.IsKnownBranch23Product(result.ProductCode))
+            // Classification exacte C01 B21 / C01 B23 / C05 Sans Fonds / C05 Avec Fonds
+            ContractProductCategory category = ContractProfileClassifier.ResolveCategory(
+                result.ProcessCode,
+                result.ProductCode,
+                result.FundFeatureCount,
+                result.ResolvedFunds);
+
+            result.ProductCategory = category;
+
+            if (ContractProfileClassifier.IsC05Process(result.ProcessCode))
+            {
+                if (category == ContractProductCategory.C05_WithFunds)
+                {
+                    result.BranchClassification = ContractBranchClassification.Branch23;
+                    result.BranchDetectionSource = BranchDetectionSource.EliaFundFeatures;
+                    result.BranchDetectionReason =
+                        $"ELIA C05 contract has {result.FundFeatureCount} active fund feature(s) -> C05 Avec Fonds.";
+                }
+                else
+                {
+                    result.BranchClassification = ContractBranchClassification.Standard;
+                    result.BranchDetectionSource = BranchDetectionSource.EliaFundFeatures;
+                    result.BranchDetectionReason =
+                        $"ELIA C05 contract has 0 active fund features -> C05 Sans Fonds (D0 + D2 only).";
+                }
+            }
+            else if (Settings.PreActivationRouting.IsKnownBranch23Product(result.ProductCode))
             {
                 result.BranchClassification = ContractBranchClassification.Branch23;
                 result.BranchDetectionSource = BranchDetectionSource.EliaProductCode;
@@ -1497,7 +1617,7 @@ namespace AutoActivator.Services
                 result.BranchClassification = ContractBranchClassification.Branch23;
                 result.BranchDetectionSource = BranchDetectionSource.EliaFundFeatures;
                 result.BranchDetectionReason =
-                    $"ELIA contract has {result.FundFeatureCount} fund feature(s) in TB5UGFF/TB5UPRF -> Branche 23.";
+                    $"ELIA contract has {result.FundFeatureCount} active fund feature(s) in TB5UGFF/TB5UPRF/TB5UFML -> Branche 23.";
             }
             else if (result.BranchClassification == ContractBranchClassification.Unknown &&
                      (!string.IsNullOrWhiteSpace(result.ProductCode) || result.FoundInElia))
@@ -1505,15 +1625,13 @@ namespace AutoActivator.Services
                 result.BranchClassification = ContractBranchClassification.Standard;
                 result.BranchDetectionSource = BranchDetectionSource.EliaProductCode;
                 result.BranchDetectionReason =
-                    $"ELIA ProductCode {DisplayValue(result.ProductCode)} with 0 fund features -> Branche 21.";
+                    $"ELIA ProductCode {DisplayValue(result.ProductCode)} with 0 active fund features -> Branche 21.";
             }
 
-            // Enrichissement automatique du canal de paiement (BANK / BROKER_NEW_GEN)
-            string? candidateChannel = !string.IsNullOrWhiteSpace(result.ChannelCode)
-                ? result.ChannelCode
-                : result.ProcessCode;
-
-            if (PaymentRoute.TryFromChannel(candidateChannel, out PaymentRoute? route) && route != null)
+            // Enrichissement automatique du canal de paiement strictement depuis ChannelCode ELIA (jamais ProcessCode !)
+            if (!string.IsNullOrWhiteSpace(result.ChannelCode) &&
+                PaymentRoute.TryFromChannel(result.ChannelCode, out PaymentRoute? route) &&
+                route != null)
             {
                 result.PaymentChannel = route.BusinessChannel == PreActivationBusinessChannel.Bank
                     ? ActivationPaymentChannel.Bank
@@ -1534,6 +1652,15 @@ namespace AutoActivator.Services
                 {
                     result.RoutingRule = route.RuleDescription;
                 }
+            }
+
+            if (result.ProductCategory != ContractProductCategory.Unknown)
+            {
+                result.PlannedJclSummary = JclRoutingPolicyService.Default.BuildPlannedPreview(
+                    result.ProductCategory,
+                    result.DistributionChannel,
+                    result.ProcessCode,
+                    result.IsActiveInLisa);
             }
         }
 
@@ -1564,6 +1691,7 @@ namespace AutoActivator.Services
                 $"Contract={DisplayValue(result.ContractNumber)} | " +
                 $"Product={DisplayValue(result.ProductCode)} | " +
                 $"Process={DisplayValue(result.ProcessCode)} | " +
+                $"Category={result.CategoryDisplay} | " +
                 $"Channel={DisplayValue(result.ChannelCode)} | " +
                 $"Branch={result.BranchDisplay} ({result.BranchClassification}) | " +
                 $"Premium={DisplayValue(result.RawPremium)} | " +
